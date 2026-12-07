@@ -255,7 +255,7 @@ func TestFsfreezeOverlayRoot(t *testing.T) {
 		assert.Len(t, targets.opened, 1)
 	})
 
-	t.Run("a second freeze is a no-op", func(t *testing.T) {
+	t.Run("a second freeze asks the kernel again on the held disk", func(t *testing.T) {
 		t.Parallel()
 		disk := &fakeHeld{path: writableDiskMountpoint}
 		targets := &fakeTargets{overlay: true, disks: []*fakeHeld{disk}}
@@ -263,8 +263,25 @@ func TestFsfreezeOverlayRoot(t *testing.T) {
 
 		require.Equal(t, http.StatusNoContent, postFsfreeze(t, api))
 		require.Equal(t, http.StatusNoContent, postFsfreeze(t, api))
-		assert.Equal(t, 1, disk.freezes)
-		assert.Len(t, targets.opened, 1)
+		assert.Equal(t, 2, disk.freezes, "FIFREEZE runs again; EBUSY is what makes it idempotent")
+		assert.Len(t, targets.opened, 1, "the held descriptor is reused, the path is not looked up")
+		assert.Same(t, disk, api.frozenDisk)
+	})
+
+	t.Run("a failed second freeze thaws and releases the held disk", func(t *testing.T) {
+		t.Parallel()
+		disk := &fakeHeld{path: writableDiskMountpoint}
+		targets := &fakeTargets{overlay: true, disks: []*fakeHeld{disk}}
+		api := newAPIWithTargets(&fakeFreezer{}, targets)
+
+		require.Equal(t, http.StatusNoContent, postFsfreeze(t, api))
+		disk.mu.Lock()
+		disk.freezeErr = errors.New("FIFREEZE: io error")
+		disk.mu.Unlock()
+		assert.Equal(t, http.StatusInternalServerError, postFsfreeze(t, api))
+		assert.Equal(t, 1, disk.thaws)
+		assert.True(t, disk.closed)
+		assert.Nil(t, api.frozenDisk)
 	})
 
 	t.Run("a thaw with nothing held thaws the verified disk", func(t *testing.T) {
@@ -329,4 +346,37 @@ func TestOverlayUpperdir(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func TestHoldFsFreezeForUpgrade(t *testing.T) {
+	t.Parallel()
+
+	t.Run("refused while a frozen disk is held", func(t *testing.T) {
+		t.Parallel()
+		disk := &fakeHeld{path: writableDiskMountpoint}
+		api := newAPIWithTargets(&fakeFreezer{}, &fakeTargets{overlay: true, disks: []*fakeHeld{disk}})
+		require.Equal(t, http.StatusNoContent, postFsfreeze(t, api))
+
+		_, err := api.HoldFsFreezeForUpgrade(t.Context())
+		require.ErrorIs(t, err, ErrFilesystemFrozen)
+		// The lock was given back: the rollback thaw still runs.
+		require.Equal(t, http.StatusNoContent, postFsthaw(t, api))
+
+		release, err := api.HoldFsFreezeForUpgrade(t.Context())
+		require.NoError(t, err, "allowed once thawed")
+		release()
+	})
+
+	t.Run("allowed on an ext4 root, and blocks freezes until released", func(t *testing.T) {
+		t.Parallel()
+		f := &fakeFreezer{}
+		api := newAPIWithTargets(f, &fakeTargets{})
+
+		release, err := api.HoldFsFreezeForUpgrade(t.Context())
+		require.NoError(t, err)
+		assert.False(t, api.fsFreezeLock.TryAcquire(1), "the freeze lock is held across the handover")
+		release()
+		require.Equal(t, http.StatusNoContent, postFsfreeze(t, api))
+		assert.Equal(t, []string{rootfsMountpoint}, f.frozen)
+	})
 }

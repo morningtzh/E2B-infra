@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -366,6 +367,13 @@ func run() error {
 	// disturbs port forwarding.
 	doUpgrade := func(newBin string) error {
 		fmt.Fprintf(os.Stderr, "envd: self-upgrade (from v%s, newBin=%q)\n", pkg.Version, newBin)
+		// A writable disk this envd froze is held by a descriptor the exec would
+		// close; refuse until it is thawed, and keep freezes out of the handover.
+		releaseFsFreeze, err := service.HoldFsFreezeForUpgrade(context.Background())
+		if err != nil {
+			return err
+		}
+		defer releaseFsFreeze()
 		// Hold the freeze lock across the WHOLE handover (freeze -> serialize ->
 		// execve), not just the freeze sweep, so a concurrent /init or /unfreeze
 		// can't acquire the lock and thaw the workload while Upgrade is
@@ -468,7 +476,11 @@ func run() error {
 			f.Close()
 		}
 		if err := doUpgrade(newBin); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			code := http.StatusInternalServerError
+			if errors.Is(err, api.ErrFilesystemFrozen) {
+				code = http.StatusConflict
+			}
+			http.Error(w, err.Error(), code)
 		}
 	})
 

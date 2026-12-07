@@ -3,6 +3,7 @@ package api
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"strconv"
@@ -20,6 +21,9 @@ const (
 	// K3/K4). The overlay root's upperdir and workdir live on it, so it is the
 	// only persisted filesystem in a filesystem-only snapshot of such a sandbox.
 	writableDiskMountpoint = e2bRootDir + "/disk"
+
+	// writableDiskDevice is the block device the initramfs mounts there.
+	writableDiskDevice = "/dev/vda"
 )
 
 // heldFilesystem is a filesystem opened by a file descriptor, so that freezing
@@ -55,10 +59,18 @@ func (a *API) targets() freezeTargets {
 // writable disk holding its upperdir is frozen instead, through a descriptor kept
 // in a.frozenDisk until thawFilesystem releases it. Callers hold fsFreezeLock.
 func (a *API) freezeFilesystem(logger *zerolog.Logger) (string, error) {
-	if a.frozenDisk != nil {
-		// Frozen earlier and not thawed: freezing again is a no-op, as FIFREEZE's
-		// EBUSY is for the rootfs.
-		return a.frozenDisk.Path(), nil
+	if disk := a.frozenDisk; disk != nil {
+		// Frozen earlier by this envd. Holding the descriptor does not mean the
+		// filesystem is still frozen (fsfreeze -u in the guest thaws it), so the
+		// kernel decides: FIFREEZE again, EBUSY meaning already frozen, as for /.
+		if err := disk.Freeze(); err != nil {
+			a.frozenDisk = nil
+			a.releaseAfterFailedFreeze(logger, disk)
+
+			return disk.Path(), err
+		}
+
+		return disk.Path(), nil
 	}
 
 	overlay, err := a.targets().RootIsOverlay()
@@ -77,12 +89,7 @@ func (a *API) freezeFilesystem(logger *zerolog.Logger) (string, error) {
 	}
 
 	if err := disk.Freeze(); err != nil {
-		// Thaw the very superblock the freeze was attempted on, so a half-finished
-		// freeze cannot leave the overlay's upper layer blocked.
-		if thawErr := disk.Thaw(); thawErr != nil {
-			logger.Error().Err(thawErr).Str("mountpoint", disk.Path()).Msg("thaw after failed freeze")
-		}
-		closeHeld(logger, disk)
+		a.releaseAfterFailedFreeze(logger, disk)
 
 		return disk.Path(), err
 	}
@@ -124,6 +131,37 @@ func (a *API) thawFilesystem(logger *zerolog.Logger) (string, error) {
 	defer closeHeld(logger, disk)
 
 	return disk.Path(), disk.Thaw()
+}
+
+// releaseAfterFailedFreeze thaws the very superblock a freeze was attempted on,
+// so a half-finished freeze cannot leave the overlay's upper layer blocked, and
+// closes it.
+func (a *API) releaseAfterFailedFreeze(logger *zerolog.Logger, disk heldFilesystem) {
+	if err := disk.Thaw(); err != nil {
+		logger.Error().Err(err).Str("mountpoint", disk.Path()).Msg("thaw after failed freeze")
+	}
+	closeHeld(logger, disk)
+}
+
+// ErrFilesystemFrozen refuses a live upgrade while this envd holds a frozen
+// writable disk: the descriptor it would thaw by does not survive the exec.
+var ErrFilesystemFrozen = errors.New("the writable disk is frozen; thaw it before upgrading envd")
+
+// HoldFsFreezeForUpgrade takes fsFreezeLock for a live upgrade and refuses it
+// while a writable disk this envd froze is still held. On success the lock stays
+// held until release, or until the exec replaces the process, so no freeze can
+// start during the handover.
+func (a *API) HoldFsFreezeForUpgrade(ctx context.Context) (release func(), err error) {
+	if err := a.fsFreezeLock.Acquire(ctx, 1); err != nil {
+		return nil, fmt.Errorf("acquire the filesystem freeze lock: %w", err)
+	}
+	if a.frozenDisk != nil {
+		a.fsFreezeLock.Release(1)
+
+		return nil, fmt.Errorf("%w (%s)", ErrFilesystemFrozen, a.frozenDisk.Path())
+	}
+
+	return func() { a.fsFreezeLock.Release(1) }, nil
 }
 
 func closeHeld(logger *zerolog.Logger, disk heldFilesystem) {

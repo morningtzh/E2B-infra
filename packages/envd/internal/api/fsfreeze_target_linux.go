@@ -20,6 +20,10 @@ type osFreezeTargets struct {
 	disk      string
 	mountinfo string
 	diskMagic int64
+	// device is the writable disk's block device, the one the initramfs mounts
+	// (WRITABLE_DEV in fc-initramfs/src/e2b-init.sh). Paths can be covered by
+	// another mount; the device number of the filesystem cannot.
+	device string
 }
 
 func newFreezeTargets() freezeTargets {
@@ -28,6 +32,7 @@ func newFreezeTargets() freezeTargets {
 		disk:      writableDiskMountpoint,
 		mountinfo: "/proc/self/mountinfo",
 		diskMagic: unix.EXT4_SUPER_MAGIC,
+		device:    writableDiskDevice,
 	}
 }
 
@@ -43,8 +48,10 @@ func (t osFreezeTargets) RootIsOverlay() (bool, error) {
 }
 
 // OpenWritableDisk opens the disk, then checks on that descriptor that it is
-// ext4 and the same filesystem (st_dev) as the upperdir of the root overlay,
-// found in mountinfo by the root's mount ID.
+// ext4, that its st_dev is the block device the initramfs mounted (/dev/vda),
+// and that it is the same filesystem as the upperdir of the root overlay, found
+// in mountinfo by the root's mount ID. The device check is the one that holds
+// when both the disk path and the upperdir path are covered by another ext4.
 func (t osFreezeTargets) OpenWritableDisk() (heldFilesystem, error) {
 	upper, err := t.rootUpperdir()
 	if err != nil {
@@ -82,6 +89,17 @@ func (t osFreezeTargets) checkDisk(f *os.File, upperDev uint64, upper string) er
 	var st unix.Stat_t
 	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
 		return fmt.Errorf("stat %s: %w", t.disk, err)
+	}
+	var dev unix.Stat_t
+	if err := unix.Stat(t.device, &dev); err != nil {
+		return fmt.Errorf("stat %s: %w", t.device, err)
+	}
+	if dev.Mode&unix.S_IFMT != unix.S_IFBLK {
+		return fmt.Errorf("%s is not a block device", t.device)
+	}
+	if st.Dev != dev.Rdev {
+		return fmt.Errorf("%s: %w: device %d:%d, %s is %d:%d", t.disk, errNotWritableDisk,
+			unix.Major(st.Dev), unix.Minor(st.Dev), t.device, unix.Major(dev.Rdev), unix.Minor(dev.Rdev))
 	}
 	if st.Dev != upperDev {
 		return fmt.Errorf("%s: %w: device %d:%d, upperdir %s is on %d:%d", t.disk, errNotWritableDisk,
