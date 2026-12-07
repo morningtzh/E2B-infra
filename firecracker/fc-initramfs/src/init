@@ -1,0 +1,6 @@
+#!/bin/busybox sh
+# E2B initramfs /init. The logic lives in /lib/e2b/init.sh (src/e2b-init.sh).
+export PATH=/bin
+# shellcheck source=e2b-init.sh
+. /lib/e2b/init.sh
+main

@@ -85,6 +85,9 @@ type API struct {
 	// fsFreezeLock serializes /fsfreeze and /fsthaw.
 	fsFreezer    fsfreeze.Freezer
 	fsFreezeLock *semaphore.Weighted
+	// readMountinfo reads /proc/self/mountinfo to pick the filesystem to freeze;
+	// nil means the real file. Tests replace it.
+	readMountinfo func() ([]byte, error)
 
 	// cpuManager applies the target online CPU count.
 	cpuManager cpus.Manager
