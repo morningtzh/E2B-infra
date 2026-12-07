@@ -33,13 +33,7 @@ func (linuxFreezer) Freeze(mountpoint string) error {
 	}
 	defer f.Close()
 
-	if err := unix.IoctlSetInt(int(f.Fd()), fiFreeze, 0); err != nil {
-		// EBUSY means the filesystem is already frozen; treat as success so the
-		// call is idempotent.
-		if errors.Is(err, unix.EBUSY) {
-			return nil
-		}
-
+	if err := FreezeFile(f); err != nil {
 		return fmt.Errorf("FIFREEZE %s: %w", mountpoint, err)
 	}
 
@@ -53,6 +47,32 @@ func (linuxFreezer) Thaw(mountpoint string) error {
 	}
 	defer f.Close()
 
+	if err := ThawFile(f); err != nil {
+		return fmt.Errorf("FITHAW %s: %w", mountpoint, err)
+	}
+
+	return nil
+}
+
+// FreezeFile freezes the filesystem f is open on. Holding f lets a caller thaw
+// that same filesystem later even if the path it was opened by now leads
+// elsewhere. EBUSY (already frozen) is success.
+func FreezeFile(f *os.File) error {
+	if err := unix.IoctlSetInt(int(f.Fd()), fiFreeze, 0); err != nil {
+		// EBUSY means the filesystem is already frozen; treat as success so the
+		// call is idempotent.
+		if errors.Is(err, unix.EBUSY) {
+			return nil
+		}
+
+		return err
+	}
+
+	return nil
+}
+
+// ThawFile thaws the filesystem f is open on. EINVAL (not frozen) is success.
+func ThawFile(f *os.File) error {
 	if err := unix.IoctlSetInt(int(f.Fd()), fiThaw, 0); err != nil {
 		// EINVAL means the filesystem is not frozen; treat as success so the
 		// call is idempotent.
@@ -60,7 +80,7 @@ func (linuxFreezer) Thaw(mountpoint string) error {
 			return nil
 		}
 
-		return fmt.Errorf("FITHAW %s: %w", mountpoint, err)
+		return err
 	}
 
 	return nil

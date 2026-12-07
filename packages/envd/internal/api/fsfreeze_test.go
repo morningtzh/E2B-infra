@@ -46,6 +46,8 @@ func (f *fakeFreezer) Thaw(mountpoint string) error {
 func newAPIWithFreezer(f *fakeFreezer) *API {
 	api := newAPIWithCgroupManager(cgroups.NewNoopManager())
 	api.fsFreezer = f
+	// An ext4 root, whatever the machine running the test has as /.
+	api.freezeTargets = &fakeTargets{}
 
 	return api
 }

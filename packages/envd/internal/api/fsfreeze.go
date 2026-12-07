@@ -19,7 +19,7 @@ const rootfsMountpoint = "/"
 // successful filesystem-only pause the VM is rebooted, so no thaw is needed; the
 // orchestrator thaws (PostFsthaw) only on the pause-failure rollback path.
 // On an overlay root (EROFS templates) the frozen filesystem is the writable
-// disk instead of /, see freezeMountpoint.
+// disk instead of /, held open until thawed; see freezeFilesystem.
 func (a *API) PostFsfreeze(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 
@@ -32,10 +32,8 @@ func (a *API) PostFsfreeze(w http.ResponseWriter, r *http.Request) {
 	}
 	defer a.fsFreezeLock.Release(1)
 
-	mountpoint := a.freezeMountpoint(&logger)
-	if err := a.fsFreezer.Freeze(mountpoint); err != nil {
+	if mountpoint, err := a.freezeFilesystem(&logger); err != nil {
 		logger.Error().Err(err).Str("mountpoint", mountpoint).Msg("freeze rootfs")
-		a.thawAfterFailedFreeze(&logger, mountpoint)
 		jsonError(w, http.StatusInternalServerError, err)
 
 		return
@@ -63,8 +61,7 @@ func (a *API) PostFsthaw(w http.ResponseWriter, r *http.Request) {
 	}
 	defer a.fsFreezeLock.Release(1)
 
-	mountpoint := a.freezeMountpoint(&logger)
-	if err := a.fsFreezer.Thaw(mountpoint); err != nil {
+	if mountpoint, err := a.thawFilesystem(&logger); err != nil {
 		logger.Error().Err(err).Str("mountpoint", mountpoint).Msg("thaw rootfs")
 		jsonError(w, http.StatusInternalServerError, err)
 

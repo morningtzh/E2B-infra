@@ -4,89 +4,94 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// mountinfoExt4Root is a template booted straight from rootfs.ext4.
-const mountinfoExt4Root = `21 1 254:0 / / rw,relatime shared:1 - ext4 /dev/vda rw,discard
-22 21 0:5 / /dev rw,nosuid shared:2 - devtmpfs devtmpfs rw,size=1012040k,nr_inodes=253010,mode=755
-23 21 0:21 / /run rw,nosuid,nodev shared:3 - tmpfs tmpfs rw,mode=755
-`
-
-// mountinfoOverlayRoot is an EROFS template after the initramfs switched to the
-// overlay root and moved /run, with the writable disk and one layer under it.
-const mountinfoOverlayRoot = `22 1 0:20 / / rw,relatime shared:1 - overlay overlay rw,lowerdir=/run/e2b-root/layer0,upperdir=/run/e2b-root/disk/upper,workdir=/run/e2b-root/disk/work,redirect_dir=on
-23 22 0:5 / /dev rw,nosuid shared:2 - devtmpfs devtmpfs rw,size=1012040k,nr_inodes=253010,mode=755
-24 22 0:21 / /run rw,nosuid,nodev shared:3 - tmpfs tmpfs rw,mode=755
-25 24 254:0 / /run/e2b-root/disk rw,relatime shared:4 - ext4 /dev/vda rw,discard
-26 24 259:0 / /run/e2b-root/layer0 ro,relatime shared:5 - erofs /dev/pmem0 ro,dax=always
-`
-
-func TestFreezeMountpointFrom(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name      string
-		mountinfo string
-		want      string
-	}{
-		{name: "ext4 root", mountinfo: mountinfoExt4Root, want: rootfsMountpoint},
-		{name: "overlay root with the writable disk", mountinfo: mountinfoOverlayRoot, want: writableDiskMountpoint},
-		{
-			name: "overlay root without the writable disk",
-			mountinfo: `22 1 0:20 / / rw,relatime - overlay overlay rw,lowerdir=/a,upperdir=/b,workdir=/c
-24 22 0:21 / /run rw,nosuid,nodev - tmpfs tmpfs rw,mode=755
-`,
-			want: rootfsMountpoint,
-		},
-		{
-			name: "ext4 root with something mounted at the disk path",
-			mountinfo: mountinfoExt4Root + `30 23 254:16 / /run/e2b-root/disk rw,relatime - ext4 /dev/vdb rw
-`,
-			want: rootfsMountpoint,
-		},
-		{
-			name: "the last mount stacked on / wins",
-			mountinfo: `1 1 0:2 / / rw - rootfs rootfs rw
-` + mountinfoOverlayRoot,
-			want: writableDiskMountpoint,
-		},
-		{
-			name: "an ext4 mounted over the overlay root wins",
-			mountinfo: mountinfoOverlayRoot + `40 22 254:16 / / rw,relatime - ext4 /dev/vdb rw
-`,
-			want: rootfsMountpoint,
-		},
-		{
-			name: "malformed lines are skipped",
-			mountinfo: "garbage\n22 1 0:20 / / rw\n\n" + `22 1 0:20 / / rw,relatime - overlay overlay rw
-25 24 254:0 / /run/e2b-root/disk rw,relatime - ext4 /dev/vda rw,discard
-`,
-			want: writableDiskMountpoint,
-		},
-		{name: "empty", mountinfo: "", want: rootfsMountpoint},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			assert.Equal(t, tt.want, freezeMountpointFrom([]byte(tt.mountinfo)))
-		})
-	}
+// fakeHeld records what was done to one opened filesystem.
+type fakeHeld struct {
+	mu        sync.Mutex
+	path      string
+	freezeErr error
+	thawErr   error
+	freezes   int
+	thaws     int
+	closed    bool
 }
 
-func newAPIWithMountinfo(f *fakeFreezer, mountinfo string, readErr error) *API {
-	api := newAPIWithFreezer(f)
-	api.readMountinfo = func() ([]byte, error) {
-		if readErr != nil {
-			return nil, readErr
-		}
+func (h *fakeHeld) Path() string { return h.path }
 
-		return []byte(mountinfo), nil
+func (h *fakeHeld) Freeze() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.freezes++
+
+	return h.freezeErr
+}
+
+func (h *fakeHeld) Thaw() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.thawErr != nil {
+		return h.thawErr
 	}
+	h.thaws++
+
+	return nil
+}
+
+func (h *fakeHeld) Close() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.closed = true
+
+	return nil
+}
+
+// fakeTargets answers the root type and hands out disks in order.
+type fakeTargets struct {
+	mu         sync.Mutex
+	overlay    bool
+	overlayErr error
+	openErr    error
+	disks      []*fakeHeld
+	opened     []*fakeHeld
+}
+
+func (t *fakeTargets) RootIsOverlay() (bool, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	return t.overlay, t.overlayErr
+}
+
+func (t *fakeTargets) OpenWritableDisk() (heldFilesystem, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.openErr != nil {
+		return nil, t.openErr
+	}
+	d := &fakeHeld{path: writableDiskMountpoint}
+	if len(t.disks) > 0 {
+		d, t.disks = t.disks[0], t.disks[1:]
+	}
+	t.opened = append(t.opened, d)
+
+	return d, nil
+}
+
+func (t *fakeTargets) set(fn func(t *fakeTargets)) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	fn(t)
+}
+
+func newAPIWithTargets(f *fakeFreezer, targets *fakeTargets) *API {
+	api := newAPIWithFreezer(f)
+	api.freezeTargets = targets
 
 	return api
 }
@@ -113,13 +118,26 @@ func postFsthaw(t *testing.T, api *API) int {
 	return rec.Code
 }
 
-func TestPostFsfreeze_PicksFilesystem(t *testing.T) {
+func TestFsfreezeExt4Root(t *testing.T) {
 	t.Parallel()
 
-	t.Run("ext4 root freezes and thaws /", func(t *testing.T) {
+	t.Run("freezes and thaws / by path", func(t *testing.T) {
 		t.Parallel()
 		f := &fakeFreezer{}
-		api := newAPIWithMountinfo(f, mountinfoExt4Root, nil)
+		targets := &fakeTargets{}
+		api := newAPIWithTargets(f, targets)
+
+		require.Equal(t, http.StatusNoContent, postFsfreeze(t, api))
+		require.Equal(t, http.StatusNoContent, postFsthaw(t, api))
+		assert.Equal(t, []string{rootfsMountpoint}, f.frozen)
+		assert.Equal(t, []string{rootfsMountpoint}, f.thawed)
+		assert.Empty(t, targets.opened, "an ext4 root never opens the writable disk")
+	})
+
+	t.Run("an unknown root type keeps /", func(t *testing.T) {
+		t.Parallel()
+		f := &fakeFreezer{}
+		api := newAPIWithTargets(f, &fakeTargets{overlayErr: errors.New("statfs /: io error")})
 
 		require.Equal(t, http.StatusNoContent, postFsfreeze(t, api))
 		require.Equal(t, http.StatusNoContent, postFsthaw(t, api))
@@ -127,59 +145,188 @@ func TestPostFsfreeze_PicksFilesystem(t *testing.T) {
 		assert.Equal(t, []string{rootfsMountpoint}, f.thawed)
 	})
 
-	t.Run("overlay root freezes and thaws the writable disk", func(t *testing.T) {
+	t.Run("a failed freeze of / is not thawed", func(t *testing.T) {
 		t.Parallel()
-		f := &fakeFreezer{}
-		api := newAPIWithMountinfo(f, mountinfoOverlayRoot, nil)
+		f := &fakeFreezer{freezeErr: errors.New("FIFREEZE /: io error")}
+		api := newAPIWithTargets(f, &fakeTargets{})
 
-		require.Equal(t, http.StatusNoContent, postFsfreeze(t, api))
-		require.Equal(t, http.StatusNoContent, postFsthaw(t, api))
-		assert.Equal(t, []string{writableDiskMountpoint}, f.frozen)
-		assert.Equal(t, []string{writableDiskMountpoint}, f.thawed)
-	})
-
-	t.Run("unreadable mountinfo keeps /", func(t *testing.T) {
-		t.Parallel()
-		f := &fakeFreezer{}
-		api := newAPIWithMountinfo(f, "", errors.New("no /proc"))
-
-		require.Equal(t, http.StatusNoContent, postFsfreeze(t, api))
-		assert.Equal(t, []string{rootfsMountpoint}, f.frozen)
+		assert.Equal(t, http.StatusInternalServerError, postFsfreeze(t, api))
+		assert.Empty(t, f.thawed)
 	})
 }
 
-func TestPostFsfreeze_FailedFreeze(t *testing.T) {
+func TestFsfreezeOverlayRoot(t *testing.T) {
 	t.Parallel()
 
-	t.Run("overlay root thaws the writable disk", func(t *testing.T) {
+	t.Run("freezes and thaws the one opened disk", func(t *testing.T) {
 		t.Parallel()
-		f := &fakeFreezer{freezeErr: errors.New("FIFREEZE /run/e2b-root/disk: io error")}
-		api := newAPIWithMountinfo(f, mountinfoOverlayRoot, nil)
+		f := &fakeFreezer{}
+		disk := &fakeHeld{path: writableDiskMountpoint}
+		targets := &fakeTargets{overlay: true, disks: []*fakeHeld{disk}}
+		api := newAPIWithTargets(f, targets)
 
-		assert.Equal(t, http.StatusInternalServerError, postFsfreeze(t, api))
-		assert.Empty(t, f.frozen)
-		assert.Equal(t, []string{writableDiskMountpoint}, f.thawed)
-	})
+		require.Equal(t, http.StatusNoContent, postFsfreeze(t, api))
+		assert.Equal(t, 1, disk.freezes)
+		assert.False(t, disk.closed, "the frozen disk stays open until thawed")
 
-	t.Run("overlay root still reports the freeze error when the thaw fails too", func(t *testing.T) {
-		t.Parallel()
-		f := &fakeFreezer{
-			freezeErr: errors.New("FIFREEZE /run/e2b-root/disk: io error"),
-			thawErr:   errors.New("FITHAW /run/e2b-root/disk: io error"),
-		}
-		api := newAPIWithMountinfo(f, mountinfoOverlayRoot, nil)
-
-		assert.Equal(t, http.StatusInternalServerError, postFsfreeze(t, api))
+		require.Equal(t, http.StatusNoContent, postFsthaw(t, api))
+		assert.Equal(t, 1, disk.thaws)
+		assert.True(t, disk.closed)
+		assert.Nil(t, api.frozenDisk)
+		assert.Len(t, targets.opened, 1, "the thaw does not look the disk up again")
+		assert.Empty(t, f.frozen, "/ is never frozen on an overlay root")
 		assert.Empty(t, f.thawed)
 	})
 
-	t.Run("ext4 root does not thaw", func(t *testing.T) {
+	// The rollback thaw must reach the filesystem that was frozen even when the
+	// layout it was found by is no longer readable or has changed.
+	for name, change := range map[string]func(t *fakeTargets){
+		"root type unreadable":   func(t *fakeTargets) { t.overlayErr = errors.New("statfs /: io error"); t.overlay = false },
+		"root now looks ext4":    func(t *fakeTargets) { t.overlay = false },
+		"disk no longer matches": func(t *fakeTargets) { t.openErr = errors.New("not the overlay root's writable disk") },
+	} {
+		t.Run("rollback thaws the frozen disk when "+name, func(t *testing.T) {
+			t.Parallel()
+			f := &fakeFreezer{}
+			disk := &fakeHeld{path: writableDiskMountpoint}
+			targets := &fakeTargets{overlay: true, disks: []*fakeHeld{disk}}
+			api := newAPIWithTargets(f, targets)
+
+			require.Equal(t, http.StatusNoContent, postFsfreeze(t, api))
+			targets.set(change)
+
+			require.Equal(t, http.StatusNoContent, postFsthaw(t, api))
+			assert.Equal(t, 1, disk.thaws)
+			assert.Empty(t, f.thawed, "/ is not thawed in place of the disk")
+		})
+	}
+
+	t.Run("a disk that fails verification is not frozen", func(t *testing.T) {
 		t.Parallel()
-		f := &fakeFreezer{freezeErr: errors.New("FIFREEZE /: io error")}
-		api := newAPIWithMountinfo(f, mountinfoExt4Root, nil)
+		f := &fakeFreezer{}
+		api := newAPIWithTargets(f, &fakeTargets{overlay: true, openErr: errNotWritableDisk})
 
 		assert.Equal(t, http.StatusInternalServerError, postFsfreeze(t, api))
-		assert.Empty(t, f.frozen)
+		assert.Empty(t, f.frozen, "nothing else is frozen instead")
+		assert.Nil(t, api.frozenDisk)
+	})
+
+	t.Run("a failed freeze thaws and releases the same disk", func(t *testing.T) {
+		t.Parallel()
+		f := &fakeFreezer{}
+		disk := &fakeHeld{path: writableDiskMountpoint, freezeErr: errors.New("FIFREEZE: io error")}
+		api := newAPIWithTargets(f, &fakeTargets{overlay: true, disks: []*fakeHeld{disk}})
+
+		assert.Equal(t, http.StatusInternalServerError, postFsfreeze(t, api))
+		assert.Equal(t, 1, disk.thaws)
+		assert.True(t, disk.closed)
+		assert.Nil(t, api.frozenDisk)
 		assert.Empty(t, f.thawed)
 	})
+
+	t.Run("a failed freeze reports the freeze error when the thaw fails too", func(t *testing.T) {
+		t.Parallel()
+		disk := &fakeHeld{path: writableDiskMountpoint, freezeErr: errors.New("FIFREEZE: io error"), thawErr: errors.New("FITHAW: io error")}
+		api := newAPIWithTargets(&fakeFreezer{}, &fakeTargets{overlay: true, disks: []*fakeHeld{disk}})
+
+		assert.Equal(t, http.StatusInternalServerError, postFsfreeze(t, api))
+		assert.True(t, disk.closed)
+	})
+
+	t.Run("a failed thaw keeps the disk for the retry", func(t *testing.T) {
+		t.Parallel()
+		disk := &fakeHeld{path: writableDiskMountpoint}
+		targets := &fakeTargets{overlay: true, disks: []*fakeHeld{disk}}
+		api := newAPIWithTargets(&fakeFreezer{}, targets)
+
+		require.Equal(t, http.StatusNoContent, postFsfreeze(t, api))
+		disk.mu.Lock()
+		disk.thawErr = errors.New("FITHAW: io error")
+		disk.mu.Unlock()
+		assert.Equal(t, http.StatusInternalServerError, postFsthaw(t, api))
+		assert.False(t, disk.closed)
+
+		disk.mu.Lock()
+		disk.thawErr = nil
+		disk.mu.Unlock()
+		require.Equal(t, http.StatusNoContent, postFsthaw(t, api))
+		assert.Equal(t, 1, disk.thaws)
+		assert.True(t, disk.closed)
+		assert.Len(t, targets.opened, 1)
+	})
+
+	t.Run("a second freeze is a no-op", func(t *testing.T) {
+		t.Parallel()
+		disk := &fakeHeld{path: writableDiskMountpoint}
+		targets := &fakeTargets{overlay: true, disks: []*fakeHeld{disk}}
+		api := newAPIWithTargets(&fakeFreezer{}, targets)
+
+		require.Equal(t, http.StatusNoContent, postFsfreeze(t, api))
+		require.Equal(t, http.StatusNoContent, postFsfreeze(t, api))
+		assert.Equal(t, 1, disk.freezes)
+		assert.Len(t, targets.opened, 1)
+	})
+
+	t.Run("a thaw with nothing held thaws the verified disk", func(t *testing.T) {
+		t.Parallel()
+		f := &fakeFreezer{}
+		disk := &fakeHeld{path: writableDiskMountpoint}
+		api := newAPIWithTargets(f, &fakeTargets{overlay: true, disks: []*fakeHeld{disk}})
+
+		require.Equal(t, http.StatusNoContent, postFsthaw(t, api))
+		assert.Equal(t, 1, disk.thaws)
+		assert.True(t, disk.closed)
+		assert.Empty(t, f.thawed)
+	})
+
+	t.Run("a thaw with nothing held and no verified disk fails", func(t *testing.T) {
+		t.Parallel()
+		f := &fakeFreezer{}
+		api := newAPIWithTargets(f, &fakeTargets{overlay: true, openErr: errNotWritableDisk})
+
+		assert.Equal(t, http.StatusInternalServerError, postFsthaw(t, api))
+		assert.Empty(t, f.thawed)
+	})
+}
+
+func TestOverlayUpperdir(t *testing.T) {
+	t.Parallel()
+
+	const overlayRoot = "22 1 0:20 / / rw,relatime shared:1 - overlay overlay rw,lowerdir=/run/e2b-root/layer0,upperdir=/run/e2b-root/disk/upper,workdir=/run/e2b-root/disk/work,redirect_dir=on\n"
+	const disk = "25 24 254:0 / /run/e2b-root/disk rw,relatime shared:4 - ext4 /dev/vda rw,discard\n"
+	const shadowingExt4 = "40 22 254:16 / / rw - ext4 /dev/vdb rw\n"
+
+	tests := []struct {
+		name      string
+		mountinfo string
+		id        uint64
+		want      string
+		wantErr   string
+	}{
+		{name: "found by mount id", mountinfo: overlayRoot + disk, id: 22, want: "/run/e2b-root/disk/upper"},
+		// An ext4 stacked on the overlay is listed first, then the overlay: the
+		// visible root is whichever ID statx reports, not the last / line.
+		{name: "line order does not matter", mountinfo: shadowingExt4 + overlayRoot + disk, id: 22, want: "/run/e2b-root/disk/upper"},
+		{name: "the visible root is ext4", mountinfo: overlayRoot + shadowingExt4 + disk, id: 40, wantErr: "not overlay"},
+		{name: "unknown mount id", mountinfo: overlayRoot, id: 99, wantErr: "not in mountinfo"},
+		{name: "overlay without upperdir", mountinfo: "22 1 0:20 / / ro - overlay overlay ro,lowerdir=/a:/b\n", id: 22, wantErr: "no upperdir"},
+		{name: "octal escapes", mountinfo: `22 1 0:20 / / rw - overlay overlay rw,lowerdir=/a,upperdir=/up\054per\040dir,workdir=/w` + "\n", id: 22, want: "/up,per dir"},
+		{name: "malformed line", mountinfo: "22 1 0:20 / / rw shared:1\n", id: 22, wantErr: "malformed"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := overlayUpperdir([]byte(tt.mountinfo), tt.id)
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
 }

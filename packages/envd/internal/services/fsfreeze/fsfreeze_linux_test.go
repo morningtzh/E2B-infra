@@ -4,9 +4,11 @@ package fsfreeze
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -204,4 +206,44 @@ func TestFreezeBlocksWritesAndThawReleasesThem(t *testing.T) {
 	content, err := os.ReadFile(written)
 	require.NoError(t, err)
 	assert.Equal(t, []byte("released by thaw"), content, "the released write should have landed")
+}
+
+// TestFreezeFileThawsTheSameFilesystem freezes through a held descriptor, hides
+// the path it was opened by under another mount, and thaws through the same
+// descriptor: the thaw reaches the frozen filesystem, not whatever the path now
+// leads to.
+func TestFreezeFileThawsTheSameFilesystem(t *testing.T) {
+	t.Parallel()
+
+	mountpoint := scratchExt4(t)
+	f, err := os.Open(mountpoint)
+	require.NoError(t, err)
+	t.Cleanup(func() { f.Close() })
+
+	require.NoError(t, FreezeFile(f))
+	require.NoError(t, FreezeFile(f), "a second freeze is a no-op")
+	t.Cleanup(func() {
+		if err := ThawFile(f); err != nil {
+			t.Logf("thawing during cleanup failed: %v", err)
+		}
+	})
+
+	// Cover the path with a tmpfs; the descriptor still names the ext4.
+	require.NoError(t, unix.Mount("tmpfs", mountpoint, "tmpfs", 0, ""))
+	t.Cleanup(func() { _ = unix.Unmount(mountpoint, unix.MNT_DETACH) })
+
+	require.NoError(t, ThawFile(f))
+	require.NoError(t, ThawFile(f), "thawing a thawed filesystem is a no-op")
+
+	// The ext4 accepts writes again: write through the descriptor's directory.
+	w, err := os.OpenFile(filepath.Join("/proc/self/fd", strconv.Itoa(int(f.Fd())), "after-thaw"), os.O_CREATE|os.O_WRONLY, 0o644)
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() { _, err := w.WriteString("x"); done <- errors.Join(err, w.Sync(), w.Close()) }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(thawedWriteTimeout):
+		t.Fatal("a write after the thaw blocked; the ext4 is still frozen")
+	}
 }
