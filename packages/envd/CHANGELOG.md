@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.10.2+pmem.1 (pmem line, unreleased)
+
+
+### Features
+
+* **envd:** on an overlay root (EROFS templates), `/fsfreeze` and `/fsthaw` act on the writable disk at `/run/e2b-root/disk`, verified as the ext4 on `/dev/vda` that holds the overlay's upperdir and held by a descriptor until thawed; an ext4 root is frozen and thawed at `/` as before
+* **envd:** `/upgrade` returns 409 while a frozen writable disk is held
+
+
+### Behavior changes
+
+* **envd:** volume mounts (`/volumes/mount` and `/init`) at, under or above `/run/e2b-root` (`/run`, `/`), as given or after following symlinks, are refused for every template, including templates without layers
+
 ## 0.10.2 (2026-10-23)
 
 

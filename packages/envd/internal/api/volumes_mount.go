@@ -48,6 +48,11 @@ func (a *API) PostVolumesMount(w http.ResponseWriter, r *http.Request) {
 
 		return
 	}
+	if err := a.checkReservedVolumes(body.VolumeMounts); err != nil {
+		jsonError(w, refusedCode, err)
+
+		return
+	}
 	unsettled, err := unsettledPathSet(body.VolumeMounts, body.UnsettledPaths)
 	if err != nil {
 		jsonError(w, refusedCode, err)
@@ -97,9 +102,6 @@ func validateVolumeMounts(volumes []VolumeMount) error {
 		}
 		if !filepath.IsAbs(volume.Path) || filepath.Clean(volume.Path) != volume.Path || volume.Path == "/" {
 			return fmt.Errorf("volume path %q must be a clean absolute path other than /", volume.Path)
-		}
-		if underE2BRoot(volume.Path) {
-			return fmt.Errorf("volume path %q is under %s, which holds the guest root's disk and layers", volume.Path, e2bRootDir)
 		}
 		if _, ok := seen[volume.Path]; ok {
 			return fmt.Errorf("volume path %q is listed twice", volume.Path)
