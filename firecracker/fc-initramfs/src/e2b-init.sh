@@ -32,11 +32,13 @@ NEWROOT=/newroot
 WRITABLE_DEV=/dev/vda
 DAXCHECK=/bin/daxcheck
 REBOOT_CMD="reboot -f"
+SWITCH_ROOT="exec switch_root"
 FAIL_WAIT=5
 # Tenths of a second to wait for the block devices to be probed.
 DEVICE_WAIT_TENTHS=50
 
 MAX_LAYERS=8
+MAX_SYMLINKS=40
 SUPPORTED_LAYOUTS="1"
 # K3 data/ manifest per layout version: space-separated name:path entries, each
 # disk/data/<name> bind-mounted at <path> in the new root. Layout v1 has none.
@@ -51,10 +53,37 @@ INIT=/sbin/init
 # boots have no console=, so /dev/console is not the UART; write there too unless
 # the console already is ttyS0.
 SERIAL_ECHO=1
+# Descriptors 7 (console) and 8 (UART) once open_outputs has run. Held open, they
+# keep working after /dev is moved into the new root.
+CONSOLE_FD=
+SERIAL_FD=
+# The validated e2b.layers, space-separated id:uuid, bottom -> top, and its length.
+LAYERS=
+LAYER_COUNT=0
+
+# open_outputs opens the console and the UART on descriptors of their own. A
+# failed redirection on exec would end the shell, so each is tried in a subshell
+# first.
+open_outputs() {
+	if (exec 7>>"$CONSOLE") 2>/dev/null; then
+		exec 7>>"$CONSOLE"
+		CONSOLE_FD=7
+	fi
+	if [ "$SERIAL_ECHO" = 1 ] && [ -c "$SERIAL" ] && (exec 8>>"$SERIAL") 2>/dev/null; then
+		exec 8>>"$SERIAL"
+		SERIAL_FD=8
+	fi
+}
 
 emit() {
-	echo "$1" >"$CONSOLE" 2>/dev/null
-	if [ "$SERIAL_ECHO" = 1 ] && [ -c "$SERIAL" ]; then
+	if [ -n "$CONSOLE_FD" ]; then
+		echo "$1" >&7 2>/dev/null
+	else
+		echo "$1" >"$CONSOLE" 2>/dev/null
+	fi
+	if [ -n "$SERIAL_FD" ]; then
+		echo "$1" >&8 2>/dev/null
+	elif [ -z "$CONSOLE_FD" ] && [ "$SERIAL_ECHO" = 1 ] && [ -c "$SERIAL" ]; then
 		echo "$1" >"$SERIAL" 2>/dev/null
 	fi
 	return 0
@@ -102,24 +131,27 @@ valid_layer_id() {
 	echo "$1" | grep -Eq '^[A-Za-z0-9-]+$'
 }
 
-# layer_entries prints e2b.layers one id:uuid per line, bottom -> top.
-layer_entries() {
-	echo "$E2B_LAYERS" | tr ',' '\n'
-}
-
-# validate_overlay_params checks e2b.layout and e2b.layers before any device is touched.
+# validate_overlay_params checks e2b.layout and e2b.layers before any device is
+# touched, and leaves the checked list in LAYERS and LAYER_COUNT. Everything
+# after this reads only those two.
 validate_overlay_params() {
-	local ok l ent id uuid n seen
+	local ok l ent id uuid n seen list
 	ok=
 	for l in $SUPPORTED_LAYOUTS; do
 		[ "$E2B_LAYOUT" = "$l" ] && ok=1
 	done
 	[ -n "$ok" ] || fail LAYOUT_UNKNOWN "e2b.layout=$E2B_LAYOUT"
 	[ -n "$E2B_LAYERS" ] || fail LAYOUT_UNKNOWN "e2b.layers is empty"
+	# Word splitting would drop empty items silently.
+	case ",$E2B_LAYERS," in
+	*,,*) fail LAYOUT_UNKNOWN "e2b.layers has an empty item: $E2B_LAYERS" ;;
+	esac
 
 	n=0
 	seen=" "
-	for ent in $(layer_entries); do
+	list=
+	set -f
+	for ent in $(echo "$E2B_LAYERS" | tr ',' ' '); do
 		id=${ent%%:*}
 		uuid=${ent#*:}
 		[ "$id" != "$ent" ] || fail LAYOUT_UNKNOWN "e2b.layers entry $ent has no uuid"
@@ -129,9 +161,15 @@ validate_overlay_params() {
 		*" $id "* | *" $uuid "*) fail LAYOUT_UNKNOWN "e2b.layers repeats $ent" ;;
 		esac
 		seen="$seen$id $uuid "
+		list="${list:+$list }$ent"
 		n=$((n + 1))
 	done
-	[ "$n" -le "$MAX_LAYERS" ] || fail LAYOUT_UNKNOWN "e2b.layers has $n layers, at most $MAX_LAYERS"
+	set +f
+	if [ "$n" -lt 1 ] || [ "$n" -gt "$MAX_LAYERS" ]; then
+		fail LAYOUT_UNKNOWN "e2b.layers has $n layers, want 1 to $MAX_LAYERS"
+	fi
+	LAYERS=$list
+	LAYER_COUNT=$n
 }
 
 # erofs_uuid <dev> prints the superblock UUID of an EROFS image. The superblock
@@ -255,7 +293,7 @@ mount_layer() {
 lowerdir_of() {
 	local lower ent
 	lower=
-	for ent in $(layer_entries); do
+	for ent in $LAYERS; do
 		lower=$ROOT_DIR/${ent%%:*}${lower:+:$lower}
 	done
 	echo "$lower"
@@ -299,12 +337,11 @@ bind_data_dirs() {
 }
 
 setup_overlay_root() {
-	local ent n
+	local ent
 	validate_overlay_params
-	n=$(layer_entries | wc -l)
-	wait_for_devices "$n"
+	wait_for_devices "$LAYER_COUNT"
 	mount_writable_disk
-	for ent in $(layer_entries); do
+	for ent in $LAYERS; do
 		mount_layer "${ent%%:*}" "${ent#*:}"
 	done
 	mount_overlay_root
@@ -324,21 +361,145 @@ setup_root() {
 	esac
 }
 
-switch_to_newroot() {
-	local m
+# resolve_in_root <path> prints path as the new root will see it once it is /,
+# every symlink followed against the new root, not the initramfs. It fails for a
+# missing component, a dangling link or too many links.
+resolve_in_root() {
+	local p rest comp cand link resolved hops restart
+	p=$1
+	hops=0
+	while :; do
+		resolved=
+		rest=${p#/}
+		restart=
+		while [ -n "$rest" ]; do
+			comp=${rest%%/*}
+			case "$rest" in
+			*/*) rest=${rest#*/} ;;
+			*) rest= ;;
+			esac
+			case "$comp" in
+			'' | .) continue ;;
+			..)
+				resolved=${resolved%/*}
+				continue
+				;;
+			esac
+			cand=$resolved/$comp
+			if [ -L "$NEWROOT$cand" ]; then
+				hops=$((hops + 1))
+				[ "$hops" -le "$MAX_SYMLINKS" ] || return 1
+				link=$(readlink "$NEWROOT$cand") || return 1
+				case "$link" in
+				/*) p=$link${rest:+/$rest} ;;
+				*) p=$resolved/$link${rest:+/$rest} ;;
+				esac
+				restart=1
+				break
+			fi
+			[ -e "$NEWROOT$cand" ] || return 1
+			resolved=$cand
+		done
+		[ -n "$restart" ] || break
+	done
+	echo "${resolved:-/}"
+}
+
+# u_at <file> <offset> <bytes> prints the little-endian unsigned integer there.
+u_at() {
+	od -An -t "u$3" -j "$2" -N "$3" "$1" | tr -d ' '
+}
+
+# elf_interp <file> prints the PT_INTERP of a 64-bit little-endian ELF, nothing
+# for a static one. It returns 2 for other ELF classes, whose interpreter is not
+# checked.
+elf_interp() {
+	local phoff phentsize phnum i off
+	[ "$(u_at "$1" 4 1)" = 2 ] && [ "$(u_at "$1" 5 1)" = 1 ] || return 2
+	phoff=$(u_at "$1" 32 8) && phentsize=$(u_at "$1" 54 2) && phnum=$(u_at "$1" 56 2) || return 1
+	[ -n "$phoff" ] && [ -n "$phentsize" ] && [ -n "$phnum" ] || return 1
+	[ "$phnum" -le 256 ] || return 1
+	i=0
+	while [ "$i" -lt "$phnum" ]; do
+		off=$((phoff + i * phentsize))
+		if [ "$(u_at "$1" "$off" 4)" = 3 ]; then
+			# p_offset at +8, p_filesz at +32; the string ends in a NUL.
+			tail -c +$(($(u_at "$1" $((off + 8)) 8) + 1)) "$1" | head -c $(($(u_at "$1" $((off + 32)) 8) - 1))
+			return 0
+		fi
+		i=$((i + 1))
+	done
+}
+
+# check_exec <name> <path in the new root> <depth> fails unless the kernel can
+# start the file: a regular executable that is an ELF whose interpreter exists in
+# the new root, or a #! script whose interpreter passes the same check.
+check_exec() {
+	local f magic interp r rc
+	f=$NEWROOT$2
+	[ -f "$f" ] || fail MOUNT_FAILED "$1 ($2) is not a regular file in the new root"
+	[ -x "$f" ] || fail MOUNT_FAILED "$1 ($2) is not executable"
+	magic=$(head -c 4 "$f" | hexdump -v -e '1/1 "%02x"')
+	case "$magic" in
+	7f454c46)
+		rc=0
+		interp=$(elf_interp "$f") || rc=$?
+		case "$rc" in
+		0) ;;
+		2)
+			log "$1 is not a 64-bit little-endian ELF, interpreter not checked"
+			return 0
+			;;
+		*) fail MOUNT_FAILED "$1 ($2) has unreadable ELF program headers" ;;
+		esac
+		[ -n "$interp" ] || return 0
+		r=$(resolve_in_root "$interp") || fail MOUNT_FAILED "$1 ($2) needs the ELF interpreter $interp, missing in the new root"
+		if [ ! -f "$NEWROOT$r" ] || [ ! -x "$NEWROOT$r" ]; then
+			fail MOUNT_FAILED "$1 ($2) needs the ELF interpreter $interp, not an executable file in the new root"
+		fi
+		;;
+	2321*)
+		interp=$(head -n 1 "$f" | cut -c3- | awk '{ print $1 }')
+		[ "$3" -lt 1 ] || fail MOUNT_FAILED "$1 ($2) is a script whose interpreter is a script too"
+		case "$interp" in
+		/*) ;;
+		*) fail MOUNT_FAILED "$1 ($2) has no absolute #! interpreter" ;;
+		esac
+		r=$(resolve_in_root "$interp") || fail MOUNT_FAILED "$1 ($2) needs the interpreter $interp, missing in the new root"
+		check_exec "interpreter $interp of $1" "$r" $(($3 + 1))
+		;;
+	*) fail MOUNT_FAILED "$1 ($2) is neither an ELF nor a #! script" ;;
+	esac
+}
+
+# check_init fails unless init= can be executed in the new root. What it cannot
+# see, such as a missing shared library or a corrupt ELF, fails after
+# switch_root has replaced this shell: PID 1 exits, the kernel panics, and
+# panic=1 resets the guest, so Firecracker still exits, without the
+# E2B_INITRAMFS_ERROR line.
+check_init() {
+	local r
 	case "$INIT" in
 	/*) ;;
 	*) fail MOUNT_FAILED "init=$INIT is not an absolute path" ;;
 	esac
-	# An absolute symlink such as /sbin/init -> /lib/systemd/systemd resolves
-	# against the initramfs here, so a link counts as present.
-	[ -e "$NEWROOT$INIT" ] || [ -L "$NEWROOT$INIT" ] || fail MOUNT_FAILED "no $INIT in the new root"
+	r=$(resolve_in_root "$INIT") || fail MOUNT_FAILED "init=$INIT does not resolve in the new root"
+	check_exec "init=$INIT" "$r" 0
+}
+
+switch_to_newroot() {
+	local m
+	check_init
 	for m in dev proc sys run; do
 		mkdir -p "$NEWROOT/$m" 2>/dev/null
 		mount --move "/$m" "$NEWROOT/$m" || fail MOUNT_FAILED "move /$m"
 	done
 	log "switch_root $NEWROOT $INIT"
-	exec switch_root "$NEWROOT" "$INIT"
+	# 7>&- 8>&- keep the two descriptors from leaking into the real init.
+	$SWITCH_ROOT "$NEWROOT" "$INIT" 7>&- 8>&-
+	# A shell whose exec returns on failure gets here; busybox ash exits instead,
+	# which ends PID 1 like the failures check_init cannot see.
+	fail MOUNT_FAILED "switch_root $NEWROOT $INIT did not start"
 }
 
 main() {
@@ -353,6 +514,7 @@ main() {
 	mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run || fail MOUNT_FAILED "tmpfs on /run"
 
 	parse_cmdline
+	open_outputs
 	log "v$E2B_INITRAMFS_VERSION root=$E2B_ROOT layout=$E2B_LAYOUT layers=$E2B_LAYERS init=$INIT"
 
 	setup_root

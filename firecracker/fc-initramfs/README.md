@@ -20,7 +20,7 @@ makes Firecracker exit.
 
 ```sh
 ./build.sh                                          # host arch
-TARGET_ARCH=arm64 CC=aarch64-linux-musl-gcc ./build.sh
+TARGET_ARCH=arm64 CC=aarch64-linux-musl-gcc ./build.sh   # CC is required across arches
 BUSYBOX_BIN=/fc-busybox/1.36.1/amd64/busybox ./build.sh
 ```
 
@@ -32,7 +32,8 @@ byte-for-byte reproducible for the same BusyBox and C compiler.
 ## Test
 
 ```sh
-make test     # tests/run.sh, under the pinned busybox once build.sh has cached it
+make test     # tests/run.sh under the pinned busybox once build.sh has cached it,
+              # then tests/build-checks.sh (cross-build and ELF checks, reproducibility)
 ```
 
 ## Publishing

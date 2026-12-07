@@ -48,6 +48,7 @@ setup() {
 	WRITABLE_DEV=$T/dev/vda
 	DAXCHECK=fake_daxcheck
 	REBOOT_CMD="record reboot -f"
+	SWITCH_ROOT=fake_switch_root
 	FAIL_WAIT=0
 	DEVICE_WAIT_TENTHS=1
 	# Regular files stand in for block devices.
@@ -58,6 +59,49 @@ setup() {
 }
 
 record() { echo "$*" >>"$T/calls"; }
+
+# fake_switch_root stands in for exec switch_root, which would replace the test.
+fake_switch_root() {
+	record "switch_root $*"
+	# 7>&- 8>&- on the call must have closed the output descriptors for it.
+	if { true >&7; } 2>/dev/null; then record "fd 7 leaked"; fi
+	[ -z "${SWITCH_RETURNS:-}" ] || return 1
+	exit 0
+}
+
+# le <value> <bytes> writes value as a little-endian integer.
+le() {
+	local v n
+	v=$1 n=$2
+	while [ "$n" -gt 0 ]; do
+		printf '%b' "\\0$(printf '%o' $((v & 255)))"
+		v=$((v >> 8))
+		n=$((n - 1))
+	done
+}
+
+# mk_elf <path> [interp] writes a 64-bit little-endian x86-64 ELF header with a
+# PT_LOAD and, given interp, a PT_INTERP naming it; mode 0755.
+mk_elf() {
+	local n str
+	str=${2:-}
+	n=1
+	[ -z "$str" ] || n=2
+	{
+		printf '\177ELF'
+		le 2 1; le 1 1; le 1 1; le 0 9          # class, data, version, pad
+		le 2 2; le 62 2; le 1 4; le 0 8         # e_type, e_machine, e_version, e_entry
+		le 64 8; le 0 8; le 0 4                 # e_phoff, e_shoff, e_flags
+		le 64 2; le 56 2; le "$n" 2; le 0 6     # e_ehsize, e_phentsize, e_phnum, e_sh*
+		le 1 4; le 5 4; le 0 48                 # PT_LOAD
+		if [ -n "$str" ]; then
+			le 3 4; le 4 4; le 176 8; le 0 16    # PT_INTERP, p_offset 176
+			le $((${#str} + 1)) 8; le 0 16        # p_filesz, p_memsz, p_align
+			printf '%s' "$str"; le 0 1
+		fi
+	} >"$1"
+	chmod 0755 "$1"
+}
 
 # fake_daxcheck passes unless the probe path contains "nodax".
 fake_daxcheck() {
@@ -70,6 +114,12 @@ fake_daxcheck() {
 # EROFS_OPTS, OVERLAY_OPTS and DISK_OPTS let a test model the kernel dropping an option.
 mount() {
 	record "mount $*"
+	if [ "$1" = --move ]; then
+		[ "$1 $2" != "--move /${MOVE_FAIL:-none}" ] || return 1
+		# What moving /dev does to the initramfs: /dev/console is gone from
+		# the old path, the device itself lives on under the new root.
+		[ "$2" != /dev ] || [ ! -e "$T/console" ] || mv "$T/console" "$T/console.moved"
+	fi
 	local t o src dst
 	t='' o='' src='' dst=''
 	while [ "$#" -gt 0 ]; do
@@ -188,7 +238,8 @@ t_cmdline_no_glob() {
 }
 
 t_lowerdir() {
-	E2B_LAYERS=layer0:$UUID0,layer1:$UUID1,layer2:e2b0a2a2-0000-4000-8000-000000000003
+	E2B_LAYOUT=1 E2B_LAYERS=layer0:$UUID0,layer1:$UUID1,layer2:e2b0a2a2-0000-4000-8000-000000000003
+	validate_overlay_params
 	eq "$(lowerdir_of)" "$ROOT_DIR/layer2:$ROOT_DIR/layer1:$ROOT_DIR/layer0"
 }
 
@@ -349,6 +400,152 @@ no_root() {
 	setup_root
 }
 
+# ── new root init= checks ──────────────────────────────────────────────────────
+
+newroot_init() {
+	mkdir -p "$NEWROOT/sbin" "$NEWROOT/lib/systemd" "$NEWROOT/lib64" "$NEWROOT/bin"
+	INIT=/sbin/init
+}
+
+t_init_static_elf() {
+	newroot_init
+	mk_elf "$NEWROOT/lib/systemd/systemd"
+	ln -s /lib/systemd/systemd "$NEWROOT/sbin/init"
+	check_init
+}
+
+t_init_interp_present() {
+	newroot_init
+	mk_elf "$NEWROOT/lib/systemd/systemd" /lib64/ld-linux-x86-64.so.2
+	mk_elf "$NEWROOT/lib64/ld-linux.so"
+	# The interpreter itself is reached through a relative link.
+	ln -s ld-linux.so "$NEWROOT/lib64/ld-linux-x86-64.so.2"
+	ln -s ../lib/systemd/systemd "$NEWROOT/sbin/init"
+	check_init
+}
+
+t_init_script() {
+	newroot_init
+	mk_elf "$NEWROOT/bin/busybox"
+	ln -s busybox "$NEWROOT/bin/sh"
+	printf '#! /bin/sh -e\necho hi\n' >"$NEWROOT/sbin/init"
+	chmod 0755 "$NEWROOT/sbin/init"
+	check_init
+}
+
+t_resolve_against_newroot() {
+	newroot_init
+	mk_elf "$NEWROOT/lib/systemd/systemd"
+	# Absolute targets resolve inside the new root, and .. stops at its top.
+	ln -s /../../lib/systemd/systemd "$NEWROOT/sbin/init"
+	eq "$(resolve_in_root /sbin/init)" /lib/systemd/systemd &&
+		eq "$(resolve_in_root /sbin/../lib/./systemd//systemd)" /lib/systemd/systemd
+}
+
+init_dangling() {
+	newroot_init
+	ln -s /lib/systemd/systemd "$NEWROOT/sbin/init"
+	switch_to_newroot
+}
+
+init_loop() {
+	newroot_init
+	ln -s /sbin/init2 "$NEWROOT/sbin/init"
+	ln -s /sbin/init "$NEWROOT/sbin/init2"
+	switch_to_newroot
+}
+
+init_directory() {
+	newroot_init
+	mkdir -p "$NEWROOT/sbin/init"
+	switch_to_newroot
+}
+
+init_not_executable() {
+	newroot_init
+	mk_elf "$NEWROOT/sbin/init"
+	chmod 0644 "$NEWROOT/sbin/init"
+	switch_to_newroot
+}
+
+init_missing_interp() {
+	newroot_init
+	mk_elf "$NEWROOT/sbin/init" /lib64/ld-linux-x86-64.so.2
+	switch_to_newroot
+}
+
+init_dangling_interp() {
+	newroot_init
+	mk_elf "$NEWROOT/sbin/init" /lib64/ld-linux-x86-64.so.2
+	ln -s /lib64/gone.so "$NEWROOT/lib64/ld-linux-x86-64.so.2"
+	switch_to_newroot
+}
+
+init_script_missing_interp() {
+	newroot_init
+	printf '#!/bin/bash\n' >"$NEWROOT/sbin/init"
+	chmod 0755 "$NEWROOT/sbin/init"
+	switch_to_newroot
+}
+
+init_unknown_format() {
+	newroot_init
+	printf 'MZ\0\0' >"$NEWROOT/sbin/init"
+	chmod 0755 "$NEWROOT/sbin/init"
+	switch_to_newroot
+}
+
+# ── switch ────────────────────────────────────────────────────────────────────
+
+t_switch_ok() {
+	newroot_init
+	mk_elf "$NEWROOT/sbin/init"
+	open_outputs
+	(switch_to_newroot) || return 1
+	grep -qx "switch_root $NEWROOT /sbin/init" "$T/calls" &&
+		grep -qx -- "mount --move /run $NEWROOT/run" "$T/calls" &&
+		! grep -q "fd 7 leaked" "$T/calls" &&
+		grep -q "^E2B_INITRAMFS switch_root" "$T/console.moved"
+}
+
+# After /dev has moved, a failing move must still reach the console through the
+# descriptor opened before.
+move_fails_after_dev() {
+	newroot_init
+	mk_elf "$NEWROOT/sbin/init"
+	open_outputs
+	MOVE_FAIL=proc
+	switch_to_newroot
+}
+
+t_move_failure_line() {
+	(move_fails_after_dev) >/dev/null 2>&1 && return 1
+	grep -q "^E2B_INITRAMFS_ERROR code=MOUNT_FAILED detail=move /proc" "$T/console.moved" &&
+		grep -qx "reboot -f" "$T/calls"
+}
+
+switch_returns() {
+	newroot_init
+	mk_elf "$NEWROOT/sbin/init"
+	open_outputs
+	SWITCH_RETURNS=1
+	switch_to_newroot
+}
+
+t_switch_return_line() {
+	(switch_returns) >/dev/null 2>&1 && return 1
+	grep -q "^E2B_INITRAMFS_ERROR code=MOUNT_FAILED detail=switch_root .* did not start" "$T/console.moved" &&
+		grep -qx "reboot -f" "$T/calls"
+}
+
+# ── layer list ────────────────────────────────────────────────────────────────
+
+t_layer_list() {
+	E2B_LAYOUT=1 E2B_LAYERS=layer0:$UUID0,layer1:$UUID1
+	validate_overlay_params
+	eq "$LAYERS" "layer0:$UUID0 layer1:$UUID1" && eq "$LAYER_COUNT" 2
+}
+
 no_init() {
 	INIT=/sbin/init
 	switch_to_newroot
@@ -415,6 +612,27 @@ run expect_fail "disk: no work/" LAYOUT_UNKNOWN missing_dir
 run expect_fail "devices: a pmem device is missing" DEVICE_MISSING missing_pmem
 run expect_fail "devices: no writable disk" DEVICE_MISSING missing_disk
 run expect_fail "devices: no device has the uuid" UUID_MISMATCH wrong_uuid
+run expect_fail "params: only a comma" LAYOUT_UNKNOWN params 1 ","
+run expect_fail "params: leading comma" LAYOUT_UNKNOWN params 1 ",layer0:$UUID0"
+run expect_fail "params: trailing comma" LAYOUT_UNKNOWN params 1 "layer0:$UUID0,"
+run expect_fail "params: empty item in the middle" LAYOUT_UNKNOWN params 1 "layer0:$UUID0,,layer1:$UUID1"
+run expect_fail "params: glob characters" LAYOUT_UNKNOWN params 1 "*"
+run check "params: one checked list for count, mounts and lowerdir" t_layer_list
+run check "init: static ELF through an absolute link" t_init_static_elf
+run check "init: ELF interpreter present through a relative link" t_init_interp_present
+run check "init: #! script with an interpreter in the new root" t_init_script
+run check "init: links resolve against the new root" t_resolve_against_newroot
+run expect_fail "init: dangling link" MOUNT_FAILED init_dangling
+run expect_fail "init: link loop" MOUNT_FAILED init_loop
+run expect_fail "init: a directory" MOUNT_FAILED init_directory
+run expect_fail "init: not executable" MOUNT_FAILED init_not_executable
+run expect_fail "init: ELF interpreter missing" MOUNT_FAILED init_missing_interp
+run expect_fail "init: ELF interpreter is a dangling link" MOUNT_FAILED init_dangling_interp
+run expect_fail "init: #! interpreter missing" MOUNT_FAILED init_script_missing_interp
+run expect_fail "init: neither ELF nor script" MOUNT_FAILED init_unknown_format
+run check "switch: moves, closes 7 and 8, execs switch_root" t_switch_ok
+run check "switch: a move after /dev still reports on the console" t_move_failure_line
+run check "switch: switch_root returning is reported" t_switch_return_line
 run expect_fail "switch: no init in the new root" MOUNT_FAILED no_init
 run expect_fail "switch: relative init=" MOUNT_FAILED relative_init
 run check "fail: one line, then reboot -f" t_fail_line

@@ -13,3 +13,4 @@ BUSYBOX_CACHE := .cache/busybox/1.36.1/amd64/busybox
 .PHONY: test
 test:
 	@if [ -x "$(BUSYBOX_CACHE)" ]; then BUSYBOX="$(CURDIR)/$(BUSYBOX_CACHE)" sh tests/run.sh; else sh tests/run.sh; fi
+	./tests/build-checks.sh

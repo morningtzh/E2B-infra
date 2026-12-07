@@ -5,7 +5,7 @@
 #
 # Usage:
 #   ./build.sh                                   # host arch
-#   TARGET_ARCH=arm64 CC=aarch64-linux-musl-gcc ./build.sh
+#   TARGET_ARCH=arm64 CC=aarch64-linux-musl-gcc ./build.sh   # CC is required across arches
 #   BUSYBOX_BIN=/fc-busybox/1.36.1/amd64/busybox ./build.sh
 #   KERNEL_BUILDS=../fc-kernels/builds KERNELS="6.1.158-pmem-erofs" ./build.sh
 #
@@ -25,10 +25,19 @@ TARGET_ARCH="${TARGET_ARCH:-$(uname -m)}"
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-0}"
 BUCKET="${BUCKET:-https://storage.googleapis.com/e2b-artifact-binaries}"
 
-case "$TARGET_ARCH" in
-  x86_64|amd64)  GO_ARCH="amd64" ;;
-  aarch64|arm64) GO_ARCH="arm64" ;;
-  *) echo "ERROR: unsupported arch: $TARGET_ARCH" >&2; exit 1 ;;
+# GO_ARCH names the output directory; ELF_MACHINE is e_machine of its binaries.
+goarch_of() {
+  case "$1" in
+    x86_64|amd64)  echo amd64 ;;
+    aarch64|arm64) echo arm64 ;;
+    *) return 1 ;;
+  esac
+}
+GO_ARCH="$(goarch_of "$TARGET_ARCH")" || { echo "ERROR: unsupported arch: $TARGET_ARCH" >&2; exit 1; }
+HOST_GO_ARCH="$(goarch_of "$(uname -m)")" || HOST_GO_ARCH="unknown"
+case "$GO_ARCH" in
+  amd64) ELF_MACHINE=62 ;;   # EM_X86_64
+  arm64) ELF_MACHINE=183 ;;  # EM_AARCH64
 esac
 
 # The published fc-busybox binaries (same pins as embed/compose/scripts/fetch-artifacts.sh).
@@ -49,6 +58,17 @@ done
 cpio --help 2>/dev/null | grep -q -- --reproducible ||
   { echo "ERROR: GNU cpio with --reproducible (2.12 or later) is required" >&2; exit 1; }
 
+# ── Compiler ──────────────────────────────────────────────────────────────────
+# musl when available (what fc-busybox links against), else a static glibc build.
+# A cross build has no sensible default compiler, so it must name one.
+if [ -z "${CC:-}" ]; then
+  if [ "$GO_ARCH" != "$HOST_GO_ARCH" ]; then
+    echo "ERROR: building for ${GO_ARCH} on ${HOST_GO_ARCH} needs CC set to a cross compiler for ${GO_ARCH} (e.g. CC=aarch64-linux-musl-gcc)" >&2
+    exit 1
+  fi
+  if command -v musl-gcc >/dev/null; then CC=musl-gcc; else CC=gcc; fi
+fi
+
 # ── BusyBox ───────────────────────────────────────────────────────────────────
 want="${BUSYBOX_SHA256[${BUSYBOX_VERSION}/${GO_ARCH}]:-}"
 [ -n "$want" ] || { echo "ERROR: no sha256 pinned for busybox ${BUSYBOX_VERSION}/${GO_ARCH}" >&2; exit 1; }
@@ -66,13 +86,23 @@ got="$(sha256sum "$BUSYBOX_BIN" | cut -d' ' -f1)"
 [ "$got" = "$want" ] || { echo "ERROR: busybox sha256 $got, want $want" >&2; exit 1; }
 
 # ── daxcheck ──────────────────────────────────────────────────────────────────
-# musl when available (what fc-busybox links against), else a static glibc build.
-if [ -z "${CC:-}" ]; then
-  if command -v musl-gcc >/dev/null; then CC=musl-gcc; else CC=gcc; fi
-fi
 "$CC" -static -Os -s -Wall -Werror \
   -ffile-prefix-map="${SCRIPT_DIR}=." -Wl,--build-id=none \
   -o "${WORK}/daxcheck" "${SCRIPT_DIR}/src/daxcheck.c"
+
+# Both binaries run in the guest: check they are 64-bit little-endian ELF for
+# TARGET_ARCH before they are packed.
+check_elf() {
+  local f="$1" ident machine
+  ident="$(od -An -t x1 -N 6 "$f" | tr -d ' \n')"
+  machine="$(od -An -t u2 -j 18 -N 2 "$f" | tr -d ' ')"
+  if [ "$ident" != "7f454c460201" ] || [ "$machine" != "$ELF_MACHINE" ]; then
+    echo "ERROR: $f is not a 64-bit little-endian ${GO_ARCH} ELF (ident ${ident}, e_machine ${machine}, want ${ELF_MACHINE})" >&2
+    exit 1
+  fi
+}
+check_elf "$BUSYBOX_BIN"
+check_elf "${WORK}/daxcheck"
 
 # ── Tree ──────────────────────────────────────────────────────────────────────
 T="${WORK}/tree"
@@ -84,7 +114,7 @@ install -m 0644 "${SCRIPT_DIR}/src/e2b-init.sh" "$T/lib/e2b/init.sh"
 
 # Only the applets /init uses get a link, so the tree does not depend on running
 # the target binary on this host.
-APPLETS="awk cat cut dd find grep head hexdump ls mkdir mount reboot sed sh sleep switch_root sync tail tr umount wc"
+APPLETS="awk cat cut dd find grep head hexdump ls mkdir mount od readlink reboot sed sh sleep switch_root sync tail tr umount wc"
 if list="$("$T/bin/busybox" --list 2>/dev/null)"; then
   for a in $APPLETS; do
     echo "$list" | grep -qx "$a" || { echo "ERROR: busybox lacks $a" >&2; exit 1; }
