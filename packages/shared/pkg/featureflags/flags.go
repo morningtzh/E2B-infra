@@ -1497,11 +1497,11 @@ func ResolveEnvdOfflineUpgrade(
 // without a LaunchDarkly client (the flag value is passed directly). It returns
 // the target path and its baked version, or ("", "", <reason>) for no upgrade.
 // envdUpgradeTargetRe constrains a concrete EnvdUpgradeTargetFlag value to a
-// bare version-ish identifier — a git SHA or a release name like v0.7.0. Dots
-// and hyphens are admitted, but no path separators and no leading dot, so the
-// value can't traverse out of the envd staging directory when joined into the
-// candidate path.
-var envdUpgradeTargetRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]*$`)
+// bare version-ish identifier — a git SHA or a release name like v0.7.0 or
+// v0.10.2+pmem.1. Dots and hyphens are admitted, and one SemVer build-metadata
+// suffix, but no path separators and no leading dot, so the value can't traverse
+// out of the envd staging directory when joined into the candidate path.
+var envdUpgradeTargetRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]*(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$`)
 
 // envdUpgradeTargetOff is the flag value that names no target.
 const envdUpgradeTargetOff = "off"

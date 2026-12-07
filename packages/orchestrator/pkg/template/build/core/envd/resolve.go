@@ -10,10 +10,11 @@ import (
 )
 
 // buildVersionRe constrains a build-envd-version target to a bare version-ish
-// identifier (v0.7.0, v0.8.0-rc1, a git SHA). Dots and hyphens are admitted,
-// but no path separators and no leading dot, so the value cannot traverse out
-// of the envd staging directory when joined into a candidate path.
-var buildVersionRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]*$`)
+// identifier (v0.7.0, v0.8.0-rc1, v0.10.2+pmem.1, a git SHA). Dots and hyphens
+// are admitted, and one SemVer build-metadata suffix, but no path separators and
+// no leading dot, so the value cannot traverse out of the envd staging directory
+// when joined into a candidate path.
+var buildVersionRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]*(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$`)
 
 // ResolveBuildBinary returns the host path of the envd binary a template
 // build bakes into the rootfs, given the build-envd-version flag's value.

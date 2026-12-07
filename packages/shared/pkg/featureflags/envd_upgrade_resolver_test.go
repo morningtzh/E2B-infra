@@ -18,20 +18,23 @@ func TestResolveEnvdUpgradePath(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	promoted := filepath.Join(dir, "envd")         // HOST_ENVD_PATH
-	shaBin := filepath.Join(dir, "envd.1f95888")   // legacy SHA-named binary, flat layout
-	verBin := filepath.Join(dir, "envd.v0.7.1")    // version-named binary, flat layout
-	nestedBin := filepath.Join(dir, "v0.8.0/envd") // versioned binary, release-bucket layout
+	promoted := filepath.Join(dir, "envd")               // HOST_ENVD_PATH
+	shaBin := filepath.Join(dir, "envd.1f95888")         // legacy SHA-named binary, flat layout
+	verBin := filepath.Join(dir, "envd.v0.7.1")          // version-named binary, flat layout
+	nestedBin := filepath.Join(dir, "v0.8.0/envd")       // versioned binary, release-bucket layout
+	metaBin := filepath.Join(dir, "v0.10.2+pmem.1/envd") // build-metadata version, release-bucket layout
 	require.NoError(t, os.WriteFile(promoted, []byte("x"), 0o755))
 	require.NoError(t, os.WriteFile(shaBin, []byte("x"), 0o755))
 	require.NoError(t, os.WriteFile(verBin, []byte("x"), 0o755))
 	require.NoError(t, os.MkdirAll(filepath.Dir(nestedBin), 0o755))
 	require.NoError(t, os.WriteFile(nestedBin, []byte("x"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Dir(metaBin), 0o755))
+	require.NoError(t, os.WriteFile(metaBin, []byte("x"), 0o755))
 
 	// Version map: promoted binary is 0.6.12, the SHA binary is 0.7.0, the
 	// flat version-named binary is 0.7.1, the nested release binary is 0.8.0.
 	// An unknown path returns an error (unreadable binary).
-	versions := map[string]string{promoted: "0.6.12", shaBin: "0.7.0", verBin: "0.7.1", nestedBin: "0.8.0"}
+	versions := map[string]string{promoted: "0.6.12", shaBin: "0.7.0", verBin: "0.7.1", nestedBin: "0.8.0", metaBin: "0.10.2+pmem.1"}
 	getVersion := func(_ context.Context, path string) (string, error) {
 		v, ok := versions[path]
 		if !ok {
@@ -73,6 +76,13 @@ func TestResolveEnvdUpgradePath(t *testing.T) {
 		// Hyphens are admitted (prerelease names like v0.7.0-rc1), so a dashed
 		// target that isn't staged is not_staged, not invalid_target.
 		{"dashed release target, not staged", "v0.7.0-rc1", "0.6.11", "", "", "not_staged"},
+		// SemVer build metadata (the pmem line's +pmem.N) is admitted; separators still are not.
+		{"build metadata target, nested layout -> nested path", "v0.10.2+pmem.1", "0.6.11", metaBin, "0.10.2+pmem.1", ""},
+		{"build metadata target, not staged", "v0.10.2+pmem.2", "0.6.11", "", "", "not_staged"},
+		{"empty build metadata -> invalid_target", "v0.10.2+", "0.6.11", "", "", "invalid_target"},
+		{"two plus signs -> invalid_target", "v0.10.2+pmem+1", "0.6.11", "", "", "invalid_target"},
+		{"slash in build metadata -> invalid_target", "v0.10.2+pmem/../../x", "0.6.11", "", "", "invalid_target"},
+		{"leading plus -> invalid_target", "+pmem.1", "0.6.11", "", "", "invalid_target"},
 	}
 
 	for _, tt := range tests {
