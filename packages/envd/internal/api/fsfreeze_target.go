@@ -9,11 +9,15 @@ import (
 )
 
 const (
+	// e2bRootDir is where the initramfs of an EROFS template mounts the writable
+	// disk and the EROFS layers before switching to the overlay root.
+	e2bRootDir = "/run/e2b-root"
+
 	// writableDiskMountpoint is where the initramfs of an EROFS template mounts the
 	// ext4 writable disk (W0 K3/K4). The overlay root's upperdir and workdir live on
 	// it, so it is the only persisted filesystem in a filesystem-only snapshot of
 	// such a sandbox.
-	writableDiskMountpoint = "/run/e2b-root/disk"
+	writableDiskMountpoint = e2bRootDir + "/disk"
 
 	mountinfoPath = "/proc/self/mountinfo"
 )
