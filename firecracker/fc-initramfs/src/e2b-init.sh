@@ -39,6 +39,13 @@ DEVICE_WAIT_TENTHS=50
 
 MAX_LAYERS=8
 MAX_SYMLINKS=40
+# Scripts a #! chain may hold before the ELF that runs it: the kernel's
+# exec_binprm (fs/exec.c, Linux 5.1 and later) gives up with ELOOP once it has
+# rewritten the program more than 5 times, so init plus 4 levels of script
+# interpreters.
+MAX_SCRIPTS=5
+# Resolved paths already seen in the current #! chain, space-separated.
+EXEC_CHAIN=
 SUPPORTED_LAYOUTS="1"
 # K3 data/ manifest per layout version: space-separated name:path entries, each
 # disk/data/<name> bind-mounted at <path> in the new root. Layout v1 has none.
@@ -431,7 +438,7 @@ elf_interp() {
 	done
 }
 
-# check_exec <name> <path in the new root> <depth> fails unless the kernel can
+# check_exec <name> <path in the new root> <scripts before it> fails unless the kernel can
 # start the file: a regular executable that is an ELF whose interpreter exists in
 # the new root, or a #! script whose interpreter passes the same check.
 check_exec() {
@@ -460,7 +467,11 @@ check_exec() {
 		;;
 	2321*)
 		interp=$(head -n 1 "$f" | cut -c3- | awk '{ print $1 }')
-		[ "$3" -lt 1 ] || fail MOUNT_FAILED "$1 ($2) is a script whose interpreter is a script too"
+		case " $EXEC_CHAIN " in
+		*" $2 "*) fail MOUNT_FAILED "$1 ($2): the #! chain loops back to $2" ;;
+		esac
+		EXEC_CHAIN="$EXEC_CHAIN $2"
+		[ "$3" -lt "$MAX_SCRIPTS" ] || fail MOUNT_FAILED "$1 ($2): the #! chain has more than $MAX_SCRIPTS scripts"
 		case "$interp" in
 		/*) ;;
 		*) fail MOUNT_FAILED "$1 ($2) has no absolute #! interpreter" ;;
@@ -484,6 +495,7 @@ check_init() {
 	*) fail MOUNT_FAILED "init=$INIT is not an absolute path" ;;
 	esac
 	r=$(resolve_in_root "$INIT") || fail MOUNT_FAILED "init=$INIT does not resolve in the new root"
+	EXEC_CHAIN=
 	check_exec "init=$INIT" "$r" 0
 }
 

@@ -442,6 +442,53 @@ t_resolve_against_newroot() {
 		eq "$(resolve_in_root /sbin/../lib/./systemd//systemd)" /lib/systemd/systemd
 }
 
+# script <path> <interpreter>: an executable #! script.
+script() {
+	printf '#!%s\n' "$2" >"$NEWROOT$1"
+	chmod 0755 "$NEWROOT$1"
+}
+
+t_init_two_script_levels() {
+	newroot_init
+	mk_elf "$NEWROOT/bin/busybox"
+	script /bin/a /bin/busybox
+	script /bin/b /bin/a
+	script /sbin/init /bin/b
+	check_init
+}
+
+# init and 4 interpreter scripts: the most the kernel runs.
+t_init_script_chain_at_limit() {
+	newroot_init
+	mk_elf "$NEWROOT/bin/busybox"
+	script /bin/s1 /bin/busybox
+	script /bin/s2 /bin/s1
+	script /bin/s3 /bin/s2
+	script /bin/s4 /bin/s3
+	script /sbin/init /bin/s4
+	check_init
+}
+
+init_script_chain_too_long() {
+	newroot_init
+	mk_elf "$NEWROOT/bin/busybox"
+	script /bin/s1 /bin/busybox
+	script /bin/s2 /bin/s1
+	script /bin/s3 /bin/s2
+	script /bin/s4 /bin/s3
+	script /bin/s5 /bin/s4
+	script /sbin/init /bin/s5
+	switch_to_newroot
+}
+
+init_script_loop() {
+	newroot_init
+	script /bin/a /bin/b
+	script /bin/b /bin/a
+	script /sbin/init /bin/a
+	switch_to_newroot
+}
+
 init_dangling() {
 	newroot_init
 	ln -s /lib/systemd/systemd "$NEWROOT/sbin/init"
@@ -622,6 +669,10 @@ run check "init: static ELF through an absolute link" t_init_static_elf
 run check "init: ELF interpreter present through a relative link" t_init_interp_present
 run check "init: #! script with an interpreter in the new root" t_init_script
 run check "init: links resolve against the new root" t_resolve_against_newroot
+run check "init: two levels of #! scripts" t_init_two_script_levels
+run check "init: #! chain at the kernel limit" t_init_script_chain_at_limit
+run expect_fail "init: #! chain over the kernel limit" MOUNT_FAILED init_script_chain_too_long
+run expect_fail "init: #! chain loops" MOUNT_FAILED init_script_loop
 run expect_fail "init: dangling link" MOUNT_FAILED init_dangling
 run expect_fail "init: link loop" MOUNT_FAILED init_loop
 run expect_fail "init: a directory" MOUNT_FAILED init_directory
