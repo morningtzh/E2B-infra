@@ -81,7 +81,7 @@ func blockDevice(t *testing.T, dev uint64, want bool) string {
 		if err != nil {
 			continue
 		}
-		for _, line := range strings.Split(string(uevent), "\n") {
+		for line := range strings.SplitSeq(string(uevent), "\n") {
 			if name, ok := strings.CutPrefix(line, "DEVNAME="); ok {
 				var st unix.Stat_t
 				node := "/dev/" + name

@@ -109,3 +109,21 @@ func TestSetupNFSRejectsReservedPathsBeforeTouchingAnything(t *testing.T) {
 	assert.Contains(t, err.Error(), "reserved")
 	assert.Empty(t, fake.ops, "the valid volume is not mounted either")
 }
+
+func TestFollowLinksReportsErrorsOtherThanNotExist(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	file := filepath.Join(root, "file")
+	require.NoError(t, os.WriteFile(file, nil, 0o644))
+
+	// A component below a regular file: ENOTDIR, which is not "does not exist".
+	_, err := followLinks(filepath.Join(file, "child"))
+	require.Error(t, err)
+	assert.False(t, os.IsNotExist(err))
+
+	// A missing component still ends the walk without an error.
+	got, err := followLinks(filepath.Join(root, "missing", "child"))
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(root, "missing", "child"), got)
+}

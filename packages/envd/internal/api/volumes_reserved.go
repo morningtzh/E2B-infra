@@ -60,9 +60,12 @@ func followLinks(path string) (string, error) {
 		}
 		next := filepath.Join(resolved, comp)
 		fi, err := os.Lstat(next)
-		if err != nil {
+		if os.IsNotExist(err) {
 			// Nothing below a missing component can be a link.
 			return filepath.Join(append([]string{next}, rest...)...), nil
+		}
+		if err != nil {
+			return "", err
 		}
 		if fi.Mode()&os.ModeSymlink == 0 {
 			resolved = next
