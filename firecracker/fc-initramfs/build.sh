@@ -20,6 +20,21 @@
 
 set -euo pipefail
 
+archive=initramfs
+case "${1:-}" in
+  "") ;;
+  seal)
+    archive=initramfs-seal
+    : "${MKFS_EROFS_BIN:?set MKFS_EROFS_BIN to static mkfs.erofs 1.7.1}"
+    headers=$(readelf -lW "$MKFS_EROFS_BIN")
+    if [[ "$headers" == *INTERP* ]]; then
+      echo "ERROR: need static mkfs.erofs" >&2
+      exit 1
+    fi
+    ;;
+  *) echo "usage: $0 [seal]" >&2; exit 2 ;;
+esac
+
 BUSYBOX_VERSION="${BUSYBOX_VERSION:-1.36.1}"
 TARGET_ARCH="${TARGET_ARCH:-$(uname -m)}"
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-0}"
@@ -112,6 +127,21 @@ install -m 0755 "${WORK}/daxcheck" "$T/bin/daxcheck"
 install -m 0755 "${SCRIPT_DIR}/src/init" "$T/init"
 install -m 0644 "${SCRIPT_DIR}/src/e2b-init.sh" "$T/lib/e2b/init.sh"
 
+if [[ "$archive" == initramfs-seal ]]; then
+  check_elf "$MKFS_EROFS_BIN"
+  # erofs-utils 1.7.1 does not accept -V. Pin the lab's static build by
+  # default. A different toolchain or target needs its own reviewed digest.
+  mkfs_sha="${MKFS_EROFS_SHA256:-101a76426974ad221eaa846ec82087f432714643a49b793b6ad75fea5b499962}"
+  [[ "$(sha256sum "$MKFS_EROFS_BIN" | cut -d' ' -f1)" == "$mkfs_sha" ]] ||
+    { echo "ERROR: mkfs.erofs SHA-256 mismatch" >&2; exit 1; }
+  (cd "$SCRIPT_DIR/../../packages/orchestrator" &&
+    CGO_ENABLED=0 GOOS=linux GOARCH="$GO_ARCH" go build -trimpath -buildvcs=false -ldflags="-s -w" -o "$T/bin/e2b-seal" ./cmd/e2b-seal)
+  check_elf "$T/bin/e2b-seal"
+  install -m 0755 "$MKFS_EROFS_BIN" "$T/bin/mkfs.erofs"
+  install -m 0755 "$SCRIPT_DIR/src/seal-init" "$T/init"
+  install -m 0644 "$SCRIPT_DIR/src/seal.sh" "$T/lib/e2b/seal.sh"
+fi
+
 # Only the applets /init uses get a link, so the tree does not depend on running
 # the target binary on this host.
 APPLETS="awk cat cut dd find grep head hexdump ls mkdir mount od readlink reboot sed sh sleep switch_root sync tail tr umount wc"
@@ -130,21 +160,21 @@ find "$T" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
 # ── Archive ───────────────────────────────────────────────────────────────────
 mkdir -p "$OUT_DIR"
 (cd "$T" && find . -mindepth 1 | LC_ALL=C sort |
-  cpio --reproducible -o -H newc -R 0:0 --quiet) | gzip -9 -n > "${OUT_DIR}/initramfs.tmp"
-mv "${OUT_DIR}/initramfs.tmp" "${OUT_DIR}/initramfs"
-(cd "$OUT_DIR" && sha256sum initramfs > initramfs.sha256)
+  cpio --reproducible -o -H newc -R 0:0 --quiet) | gzip -9 -n > "${OUT_DIR}/${archive}.tmp"
+mv "${OUT_DIR}/${archive}.tmp" "${OUT_DIR}/${archive}"
+(cd "$OUT_DIR" && sha256sum "$archive" > "$archive.sha256")
 
 echo "BusyBox: ${BUSYBOX_VERSION} ${got}"
 echo "CC:      $("$CC" --version | head -n 1)"
-echo "Output:  ${OUT_DIR}/initramfs ($(stat -c%s "${OUT_DIR}/initramfs") bytes)"
-echo "sha256:  $(cut -d' ' -f1 "${OUT_DIR}/initramfs.sha256")"
+echo "Output:  ${OUT_DIR}/${archive} ($(stat -c%s "${OUT_DIR}/${archive}") bytes)"
+echo "sha256:  $(cut -d' ' -f1 "${OUT_DIR}/${archive}.sha256")"
 
 # ── Copy beside the kernels ───────────────────────────────────────────────────
 if [ -n "${KERNEL_BUILDS:-}" ] && [ -n "${KERNELS:-}" ]; then
   for k in $KERNELS; do
     dst="${KERNEL_BUILDS}/vmlinux-${k}/${GO_ARCH}"
     [ -f "${dst}/vmlinux.bin" ] || { echo "ERROR: no ${dst}/vmlinux.bin; build kernel ${k} first" >&2; exit 1; }
-    install -m 0644 "${OUT_DIR}/initramfs" "${OUT_DIR}/initramfs.sha256" "$dst/"
-    echo "Copied:  ${dst}/initramfs"
+    install -m 0644 "${OUT_DIR}/${archive}" "${OUT_DIR}/${archive}.sha256" "$dst/"
+    echo "Copied:  ${dst}/${archive}"
   done
 fi

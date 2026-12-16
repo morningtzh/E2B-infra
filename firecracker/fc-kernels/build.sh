@@ -120,8 +120,6 @@ build_version() {
 
   echo "Starting build for kernel version: $version (${target_arch})"
 
-  cp "$SCRIPT_DIR/configs/${target_arch}/${version}.config" .config
-
   local stem tag=""
   stem="$(version_stem "$version")"
   # get_tag greps, so no match is a non-zero exit, not just empty output.
@@ -149,6 +147,13 @@ build_version() {
     fi
   fi
 
+  local pmem="$SCRIPT_DIR/scripts/pmem-config.sh"
+  if [[ "$version" == "6.1.158-pmem-erofs" ]]; then
+    "$pmem" prepare "$SCRIPT_DIR/configs/$target_arch/$stem.config" .config
+  else
+    cp "$SCRIPT_DIR/configs/$target_arch/$version.config" .config
+  fi
+
   if [[ "${CONFIG_ONLY:-}" == "1" ]]; then
     # Only while resolving: a build takes the salt as committed, like the rest
     # of the config, so what ships is what was reviewed.
@@ -160,6 +165,9 @@ build_version() {
 
   echo "Resolving config against the $version tree"
   make $make_opts olddefconfig
+  if [[ "$version" == "6.1.158-pmem-erofs" ]]; then
+    "$pmem" verify .config
+  fi
 
   if [[ "${CONFIG_ONLY:-}" == "1" ]]; then
     echo "Writing the resolved config back to configs/${target_arch}/${version}.config"
@@ -218,6 +226,10 @@ main() {
     exit 1
   fi
 
+  if [[ "$single_version" == "6.1.158-pmem-erofs" && ( "$target_arch" != x86_64 || "${CONFIG_ONLY:-}" == 1 ) ]]; then
+    echo "pmem-erofs derives its config from the x86_64 base at build time" >&2
+    exit 1
+  fi
   install_dependencies "$target_arch"
 
   ensure_linux_repo

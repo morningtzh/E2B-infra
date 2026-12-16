@@ -51,3 +51,48 @@ KERNEL_BUILDS=../fc-kernels/builds KERNELS="<kernel version>" ./build.sh
 
 Existing objects are never overwritten, and templates record the initramfs
 sha256, so a changed initramfs ships under a new kernel version name.
+
+## Offline sealing experiment (Linux, amd64)
+
+Use a dedicated bare-metal test node with KVM. The lab driver only accepts a
+quiescent regular file as input. It copies that disk into a disposable build
+directory and boots an isolated guest without a NIC. It never mounts template
+data on the host. Leave enough free disk space for the source copy, guest
+scratch space, a padded layer and the optional fresh disk.
+
+Build a static erofs-utils 1.7.1 with libtool's `make LDFLAGS=-all-static`.
+The default SHA-256 matches the original lab binary. For a separate reviewed
+build set `MKFS_EROFS_SHA256` to its pinned digest. From the repository root:
+
+```sh
+make -C firecracker/fc-initramfs seal MKFS_EROFS_BIN=/path/to/static/mkfs.erofs
+(cd packages/orchestrator && go build -o /path/to/e2b-seal-lab ./cmd/e2b-seal-lab)
+```
+
+The runtime image remains `initramfs`. The sealing guest uses `initramfs-seal`.
+Given absolute paths for FC, the kernel, the sealing image and the layer store,
+run the following on the test node with disposable output paths:
+
+```sh
+seal_layer() {
+  /path/to/e2b-seal-lab -fc "$FC" -kernel "$KERNEL" -initrd "$SEAL_INITRD" \
+    -store "$STORE" -scope "$TEAM" "$@"
+}
+seal_layer -build "$BASE_ID" -source "$FROZEN_EXT4" -disk base.ext4 > base.json
+# Boot the base layer with a copy of base.ext4 and the runtime initramfs.
+# After the build steps, supply a consistent offline copy of that writable disk.
+seal_layer -build "$STEP_ID" -source "$FROZEN_UPPER" -parent base.json -disk final.ext4 > final.json
+```
+
+Each invocation needs a unique build ID. The output JSON is a lab chain in
+bottom-to-top order. It includes the local path, EROFS UUID, scope, padded
+length and SHA-256 for each layer. Use the runtime initramfs with one read-only
+pmem device per entry and matching `e2b.layers=layer0:<uuid>,layer1:<uuid>`.
+Use a fresh disk output path. Its virtual length equals the source disk length.
+The driver validates existing layers in the same scope, caps the chain at eight
+devices and 7522 MiB, and rejects invalid or duplicate result lines. Failed
+runs can leave an unreferenced verified layer in the test store.
+
+The lab chain is local to the node. Template-manager still uses its static
+input format. This tool does not register a build, take a freeze checkpoint,
+upload to object storage or verify a restored production template.

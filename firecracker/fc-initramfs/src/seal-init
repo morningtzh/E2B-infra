@@ -1,0 +1,14 @@
+#!/bin/busybox sh
+export PATH=/bin
+# shellcheck source=e2b-init.sh
+. /lib/e2b/init.sh
+# shellcheck source=seal.sh
+. /lib/e2b/seal.sh
+mount -t devtmpfs devtmpfs /dev || reboot -f
+exec </dev/console >/dev/console 2>&1
+mount -t proc proc /proc || seal_abort SOURCE_MOUNT_FAILED
+mount -t sysfs sysfs /sys || seal_abort SOURCE_MOUNT_FAILED
+mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run || seal_abort SOURCE_MOUNT_FAILED
+parse_cmdline
+open_outputs
+seal_main

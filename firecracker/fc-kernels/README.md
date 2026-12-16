@@ -67,3 +67,13 @@ Output directories use Go's `runtime.GOARCH` convention (`amd64`, `arm64`) so th
 ## License
 
 This project is licensed under the Apache License 2.0. See [LICENSE](../../LICENSE) for details.
+
+### Experimental x86_64 pmem guest
+
+On a dedicated kernel builder, run `./build.sh 6.1.158-pmem-erofs x86_64`.
+This opt-in version inherits the 6.1.158 config and patches. The build
+applies `scripts/pmem-config.sh`, runs olddefconfig and checks the resulting
+built-ins, including the NFSv3 client used by envd. The regular version list
+and its outputs stay unchanged. Run `scripts/test-pmem-config.sh` for an
+offline check of the config transformation and rejection of missing options.
+That test does not resolve Kconfig dependencies or boot the kernel.

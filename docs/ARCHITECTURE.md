@@ -369,8 +369,8 @@ Key mechanisms (all under `pkg/sandbox/`):
   boots exactly as before. Until builds produce layers, template-manager reads the layout of
   from-image builds from `PMEM_STATIC_LAYERS_FILE` once per build; it goes into the metadata and,
   only for those builds, into the base layer cache key. Builds from such a template inherit the
-  layers and record the initramfs of their own kernel. The layer store only checks that
-  pre-placed files exist.
+  layers and record the initramfs of their own kernel. The static store checks presence and length on acquire.
+  Its experimental import path checks file contents before publishing.
 - **Template cache** (`template/`): templates are fetched lazily from object storage and cached
   on local disk (and optionally on a shared NFS chunk cache, or fetched peer-to-peer from other
   nodes before upload completes). Every reader of a cached template holds a pin on it — a
@@ -1377,9 +1377,20 @@ a corrupt ELF, out of memory) print no such line: PID 1 exits, the kernel panics
 resets the guest, so Firecracker exits all the same. Snapshot resume does not re-run the initramfs; the mounts are in the snapshot.
 envd freezes the writable disk instead of `/` for a filesystem-only pause (see Envd).
 
-Not covered yet: builds that produce the layers and the writable disk (sealing), the orchestrator
-matching the error line, host-side code that edits rootfs files by path (the offline envd swap
-refuses an EROFS template's disk), and acceptance on a real guest.
+The opt-in x86_64 kernel build `6.1.158-pmem-erofs` derives from the 6.1.158 configuration
+and requires built-in NFSv3 for envd volumes. The runtime image and the build-only
+`initramfs-seal` are separate artifacts.
+
+The experimental offline driver (`packages/orchestrator/cmd/e2b-seal-lab`) boots a separate
+Firecracker guest with a copy of a quiescent ext4 disk, a marked scratch drive and optional
+parent pmem layers. The guest runs `e2b-seal` to normalize permissions, prepare a base tree
+or an overlay delta, and optionally seed a fresh writable disk. It flushes the EROFS
+device before reporting success on the serial console. After Firecracker exits the driver
+checks the token, length and superblock, pads the image to 2 MiB, hashes it and imports it
+into the static team store without replacing an existing inode. The resulting chain is
+local to the lab. Template-manager still requires pre-placed layers and a static manifest.
+Automatic sealing, registration, upload and recovery checks are outside this driver.
+The offline envd swap still refuses an EROFS template's disk.
 
 ## Deployment topology
 

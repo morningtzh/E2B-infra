@@ -11,8 +11,8 @@ import (
 	"github.com/google/uuid"
 )
 
-// StaticLayerStore serves layers that were placed on the node beforehand, at the paths given by Paths. It never
-// downloads and does not compute digests; it only checks that the file exists and has the expected length.
+// StaticLayerStore serves layers that were placed on the node beforehand, at the paths given by Paths. Acquire only
+// checks that a file exists and has the expected length. Import also verifies its digest.
 //
 // It exists so the restore path (pmem devices, per-layer symlinks, snapshot load) can be developed and tested
 // before the W4 implementation lands. Do not use it in production.
