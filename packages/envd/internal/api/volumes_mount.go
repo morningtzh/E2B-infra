@@ -48,6 +48,11 @@ func (a *API) PostVolumesMount(w http.ResponseWriter, r *http.Request) {
 
 		return
 	}
+	if err := a.checkReservedVolumes(body.VolumeMounts); err != nil {
+		jsonError(w, refusedCode, err)
+
+		return
+	}
 	unsettled, err := unsettledPathSet(body.VolumeMounts, body.UnsettledPaths)
 	if err != nil {
 		jsonError(w, refusedCode, err)

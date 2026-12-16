@@ -13,10 +13,11 @@ func TestResolveBuildBinary(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	promoted := filepath.Join(dir, "envd")      // HOST_ENVD_PATH
-	flat := filepath.Join(dir, "envd.v0.7.0")   // flat versioned sibling
-	nested := filepath.Join(dir, "v0.7.1/envd") // release-bucket layout
-	rc := filepath.Join(dir, "envd.v0.8.0-rc1") // flat prerelease sibling
+	promoted := filepath.Join(dir, "envd")            // HOST_ENVD_PATH
+	flat := filepath.Join(dir, "envd.v0.7.0")         // flat versioned sibling
+	nested := filepath.Join(dir, "v0.7.1/envd")       // release-bucket layout
+	rc := filepath.Join(dir, "envd.v0.8.0-rc1")       // flat prerelease sibling
+	meta := filepath.Join(dir, "envd.v0.10.2+pmem.1") // flat sibling with build metadata
 	// The promoted binary is a real executable: the unstaged-target fallback
 	// probes its baked version with `envd -version`.
 	require.NoError(t, os.WriteFile(promoted, []byte("#!/bin/sh\necho 0.7.2\n"), 0o755))
@@ -24,6 +25,7 @@ func TestResolveBuildBinary(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Dir(nested), 0o755))
 	require.NoError(t, os.WriteFile(nested, []byte("x"), 0o755))
 	require.NoError(t, os.WriteFile(rc, []byte("x"), 0o755))
+	require.NoError(t, os.WriteFile(meta, []byte("x"), 0o755))
 
 	tests := []struct {
 		name     string
@@ -49,6 +51,14 @@ func TestResolveBuildBinary(t *testing.T) {
 		{"path traversal rejected", "../../etc/passwd", "", true},
 		{"slash rejected", "sub/envd", "", true},
 		{"leading dot rejected", ".hidden", "", true},
+		// SemVer build metadata (the pmem line's +pmem.N) is a version, not a path.
+		{"build metadata sibling resolves", "v0.10.2+pmem.1", meta, false},
+		{"unstaged build metadata errors", "v0.10.2+pmem.2", "", true},
+		{"empty build metadata rejected", "v0.10.2+", "", true},
+		{"empty build metadata identifier rejected", "v0.10.2+pmem..1", "", true},
+		{"two plus signs rejected", "v0.10.2+pmem+1", "", true},
+		{"slash in build metadata rejected", "v0.10.2+pmem/../../x", "", true},
+		{"leading plus rejected", "+pmem.1", "", true},
 	}
 
 	for _, tt := range tests {

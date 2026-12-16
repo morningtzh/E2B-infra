@@ -479,6 +479,13 @@ func (a *API) SetData(ctx context.Context, logger zerolog.Logger, data PostInitJ
 		}
 	}
 
+	// A reserved volume path refuses the whole list before anything is unmounted.
+	if data.VolumeMounts != nil {
+		if err := a.checkReservedVolumes(*data.VolumeMounts); err != nil {
+			return fmt.Errorf("failed to setup NFS volumes: %w", err)
+		}
+	}
+
 	// Before setupNFS mounts anything: a stale mount holds the server's NFS
 	// client, which a new mount would reuse. The orchestrator leaves volumeMounts
 	// out when the list is empty, so this runs without it too.
@@ -806,6 +813,11 @@ func (a *API) setupNFS(ctx context.Context, logger zerolog.Logger, lifecycleID *
 	requestLifecycleID := derefString(lifecycleID)
 	if a.nfsFailure.err != nil && a.nfsFailure.lifecycleID == requestLifecycleID {
 		return a.nfsFailure.err
+	}
+
+	// Before anything below unmounts, creates or mounts a path.
+	if err := a.checkReservedVolumes(mounts); err != nil {
+		return err
 	}
 
 	logger.Debug().Int("count", len(mounts)).Msg("Setting up NFS volumes")

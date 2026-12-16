@@ -448,6 +448,20 @@ The agent inside every VM (started by systemd very early in boot), port 49983, c
   not guest reboot. Retired roots may be trusted until cleanup succeeds, and an independent
   trust-store rebuild can restore a copy from a customer source file. Applications that
   cached their trust store must reload it.
+- **Filesystem freeze** (`internal/api/fsfreeze*.go`): `/fsfreeze` and `/fsthaw` quiesce the
+  filesystem a filesystem-only pause captures. On an ext4 root that is `/`, frozen and thawed by
+  path as it always was. On an overlay root (EROFS templates, below) envd freezes the writable
+  disk instead, after checking that `/` is overlayfs (`statfs`), that `/run/e2b-root/disk` is ext4
+  and that it is the filesystem (`st_dev`) holding the root overlay's upperdir, found in mountinfo
+  by the root's mount ID, and that its device number is the one of `/dev/vda`, the block device the
+  initramfs mounted, which holds even when both paths are covered by another ext4; any mismatch
+  fails the freeze without freezing anything else. The disk is held by a descriptor until
+  `/fsthaw` (or the failed-freeze cleanup) thaws that same superblock; a repeated `/fsfreeze`
+  re-runs FIFREEZE on it, EBUSY meaning already frozen. `/upgrade` is refused with 409 while a
+  frozen disk is held, since the exec would drop the descriptor; after any other envd restart a
+  thaw can only re-verify the path. Volume paths (`/volumes/mount` and `/init`) at, under, or
+  above `/run/e2b-root` (`/run`, `/`), as given or after following symlinks, are refused before
+  anything is unmounted or mounted, for every template.
 - **Auth**: `X-Access-Token` header checked against a token delivered via Firecracker MMDS;
   signed URLs for file endpoints. `/init` is exempt (it is what *delivers* the token), which is the
   main reason the proxy refuses it outright.
@@ -1340,6 +1354,32 @@ knowing whether any live build still depends on it; this is what the TOS ref-cou
   artifacts.
 - No code reads `tos_ancestor_reference_count` to actually delete anything yet; this currently only
   maintains the reference counts for a future cleanup job to consume.
+
+### Overlay root for EROFS templates
+
+The pmem line adds templates whose read-only content is EROFS layers on virtio-pmem devices
+(DAX, shared page cache across sandboxes on a node) and whose `rootfs.ext4` is only a writable
+disk with `upper/`, `work/` and `data/`. A template without layers boots exactly as before: no
+initramfs, `/dev/vda` is the ext4 root.
+
+With layers, a cold boot loads an initramfs published beside the kernel
+(`/fc-kernels/<kernel>/[<arch>/]initramfs`, source and build script in
+`firecracker/fc-initramfs/`) and passes `e2b.root=overlay e2b.layout=1
+e2b.layers=layer0:<uuid>,…` on the kernel command line. Its `/init` mounts the writable disk at
+`/run/e2b-root/disk` (ext4, `discard`, journal replayed at mount), finds each layer among the
+`/dev/pmem*` devices by EROFS superblock UUID and mounts it `ro,dax=always` at
+`/run/e2b-root/<id>` with DAX checked, mounts the overlay root (`lowerdir` top to bottom,
+`upperdir` and `workdir` on the disk, `index=off,metacopy=off,redirect_dir=on`), checks that
+`init=` can execute in the new root, and `switch_root`s to it. A failure it can detect prints
+`E2B_INITRAMFS_ERROR code=… detail=…` on the console and the UART and runs `reboot -f`, so
+Firecracker exits. Failures after `switch_root` has replaced `/init` (a missing shared library,
+a corrupt ELF, out of memory) print no such line: PID 1 exits, the kernel panics and `panic=1`
+resets the guest, so Firecracker exits all the same. Snapshot resume does not re-run the initramfs; the mounts are in the snapshot.
+envd freezes the writable disk instead of `/` for a filesystem-only pause (see Envd).
+
+Not covered yet: builds that produce the layers and the writable disk (sealing), the orchestrator
+matching the error line, host-side code that edits rootfs files by path (the offline envd swap
+refuses an EROFS template's disk), and acceptance on a real guest.
 
 ## Deployment topology
 
