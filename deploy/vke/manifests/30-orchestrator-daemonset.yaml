@@ -1,0 +1,330 @@
+# orchestrator DaemonSet(合并角色:orchestrator + template-manager)
+#
+# ⚠️ 部署前必须替换的占位符:
+#   <VCR_REGISTRY>/e2b/orchestrator:2026.30-nfs-test-20261109   —— 装了 orchestrator 二进制的镜像。必须是 glibc 系基础镜像
+#                            (实测生产二进制需要 glibc 2.34+,Alpine/musl 和 scratch 起不来),
+#                            且要装齐 orchestrator 会 exec 的宿主机工具。
+#   900Gi    —— 要小于等于节点预留量。生产是 500000 页≈976GiB;
+#                            第一轮建议先小点(如 100Gi)验链路。
+#   TOS_*                —— 见 50-secrets.example.yaml
+#
+# 启动方式说明(两条路,这里选了 nsenter):
+#   生产是 Nomad raw_exec 直接跑在宿主机上。k8s 下两种做法的 mount/cgroup/
+#   资源记账语义不同:
+#     (a) 容器进程   —— orchestrator 作为 pod 主进程,靠 hostPID/hostNetwork/
+#                        privileged + 各种 mount 补齐能力
+#     (b) nsenter     —— pod 只是启动器,真正进程在宿主机命名空间(embed 的做法)
+#   这里用 (b),因为它最接近生产的 raw_exec 语义,sandbox 的 cgroup 归属也和
+#   现在一致。代价是 pod 的 resource limit 管不到 sandbox —— 但这点 (a) 也一样,
+#   因为 Firecracker 进程在 /sys/fs/cgroup/e2b/ 下,不在 pod 的 cgroup 里。
+#   【这个选择需要实测验证,见 02 文档未知项 #9】
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: orchestrator
+  namespace: e2b-experiment
+  labels:
+    app.kubernetes.io/name: orchestrator
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: orchestrator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: orchestrator
+        # api 的两个发现 selector 都指向这个 label —— 因为是合并角色,
+        # 而一个 label key 不能有两个值,所以不能用上游默认的
+        # app.kubernetes.io/name=orchestrator / =template-manager
+        e2b.dev/role: orchestrator
+    spec:
+      serviceAccountName: e2b-orchestrator
+      imagePullSecrets:
+        - name: cr-volces
+
+      # ① 容忍 EBM 节点池的 taint(自定义 taint 不在 DaemonSet 的自动 toleration 里)
+      tolerations:
+        - key: e2b.dev/sandbox
+          operator: Equal
+          value: "true"
+          effect: NoSchedule
+
+      # ② taint 只排斥不吸引 —— 没有 nodeSelector 的话它还会跑到控制面节点上,
+      #    而那台没有 KVM
+      nodeSelector:
+        NodeType: Sandbox
+
+      hostNetwork: true      # kube.NewPods 读 status.HostIP,必须
+      hostPID: true          # nsenter -t 1 需要
+      dnsPolicy: ClusterFirstWithHostNet
+
+      # 排空预算。orchestrator 收 SIGTERM 后:标 Draining → sleep 15s 等传播
+      # → 等 sandbox 自然退出(可能几小时)。
+      # 但正式的摘机器流程应该走 ServiceStatusOverride API 提前排空,
+      # 这里的 grace period 只覆盖最后的清理。
+      terminationGracePeriodSeconds: 600
+
+      initContainers:
+        # --- 宿主机准备:preflight → host-setup ---
+        - name: preflight
+          image: <VCR_REGISTRY>/e2b/orchestrator:2026.30-nfs-test-20261109
+          securityContext: { privileged: true }
+          command:
+            - /bin/sh
+            - -c
+            - |
+              exec nsenter -t 1 -m -u -i -n -p -- /bin/bash -s < /opt/e2b/preflight.sh
+          volumeMounts:
+            - { name: scripts, mountPath: /opt/e2b }
+
+        # --- 内核闸门:宿主机内核不对就不让 orchestrator 起来 ---
+        # 放在 preflight 之后、host-setup 之前:内核不对就没必要再改宿主机。
+        #
+        # ⚠️ 必须是 initContainer,不能用 readinessProbe。
+        #    api 的服务发现(shared/pkg/servicediscovery/kube/pods.go)只判
+        #    `p.Status.Phase != PodRunning`,源码注释写明
+        #    "the Ready condition is deliberately not consulted"
+        #    —— readinessProbe 失败的 pod 照样会被派沙箱。
+        #    卡在 initContainer 的 pod 是 Pending,进不了 PodRunning,才摘得掉。
+        #
+        # 堵的是节点池 InitializeScript 装内核那 94 秒窗口:节点先以 6.8 Ready
+        # (InitializeScript 跑在 kubelet 之后),这期间建的沙箱会被重启杀掉。
+        # 有了这个闸,那段时间 orchestrator 不 Running,api 发现不到这台。
+        # 重启后内核对了,闸自动放行。
+        #
+        # fail-closed。内核升级失败的节点会一直 Init:Error,不自愈、不告警:
+        #   kubectl -n e2b-experiment get pods -l app.kubernetes.io/name=orchestrator
+        #   kubectl -n e2b-experiment logs <pod> -c kernel-gate
+        - name: kernel-gate
+          image: <VCR_REGISTRY>/e2b/orchestrator:2026.30-nfs-test-20261109
+          securityContext: { privileged: true }
+          env:
+            # 要求和生产一致。preflight 的下限是 6.8(上游写死的),6.8 能跑沙箱
+            # 但 memory.peak 只读 → 指标退化成历史累计峰值,所以这里更严。
+            # 临时放行:改成 "6.8"(代价见 kernel-gate.sh 注释)
+            - { name: KG_MIN_KERNEL, value: "6.14" }
+          command:
+            - /bin/sh
+            - -c
+            - |
+              exec nsenter -t 1 -m -u -i -n -p -- /bin/bash -s < /opt/e2b/kernel-gate.sh
+          volumeMounts:
+            - { name: scripts, mountPath: /opt/e2b }
+
+        - name: host-setup
+          image: <VCR_REGISTRY>/e2b/orchestrator:2026.30-nfs-test-20261109
+          securityContext: { privileged: true }
+          env:
+            - { name: NBDS_MAX, value: "4096" }
+            - { name: NBD_MAX_PART, value: "0" }
+            - { name: VRT_CIDR, value: "10.12.0.0/16" }
+          command:
+            - /bin/sh
+            - -c
+            - |
+              exec nsenter -t 1 -m -u -i -n -p -- /bin/bash -s < /opt/e2b/host-setup.sh
+          volumeMounts:
+            - { name: scripts, mountPath: /opt/e2b }
+
+        # --- 把 orchestrator 二进制和 fc-* 制品装到宿主机 ---
+        # 为什么不是 COPY 到容器里就行:launcher 用 nsenter 进宿主机 mount
+        # namespace 执行 orchestrator,那个进程看不到容器镜像层。交接文档原文:
+        #   "如果 launcher 通过 nsenter 使用宿主机 mount namespace 和根文件系统,
+        #    这些文件需要安装到宿主机可见路径,只 COPY 到容器层不够。"
+        #
+        # 这一步替代了原来的 fetch-artifacts —— fc-* 已烤进镜像,不从公共桶拉。
+        # 原因:生产用的是 E2B 定制 FC release line v1.14-0.2.0(含 memfd/UFFD/
+        # write-protect 扩展),公共桶里没有;且旧模板可能指向 v1.12.1_* 版本。
+        #
+        # 幂等:按 sha256 比对,内容相同跳过。实测第二次运行 0 次写入。
+        - name: install-artifacts
+          image: <VCR_REGISTRY>/e2b/orchestrator:2026.30-nfs-test-20261109
+          securityContext: { privileged: true }
+          env:
+            - { name: HOST_ROOT,  value: "/host" }
+            # ⚠️ 必须和 orchestrator-launch.sh 里写死的 exec 路径一致。
+            #    那个脚本是上游原版,硬编码 /var/lib/e2b/bin/orchestrator;
+            #    装到别处会让 launcher exec 一个不存在的文件,pod 起来就死。
+            #    host-setup.sh 已经建好这个目录。
+            - { name: ORCH_DEST,  value: "/var/lib/e2b/bin/orchestrator" }
+          command: ["/opt/e2b/install-artifacts.sh"]
+          volumeMounts:
+            - { name: host-root, mountPath: /host }
+
+      containers:
+        - name: orchestrator
+          image: <VCR_REGISTRY>/e2b/orchestrator:2026.30-nfs-test-20261109
+          securityContext: { privileged: true }
+          # launcher 负责:nsenter 进宿主机起 orchestrator;
+          # 收到 SIGTERM 时先清 sandbox cgroup 再转发信号
+          # (compose 的 pre_stop hook 不触发,所以要自己做)
+          command: ["/bin/bash", "/opt/e2b/orchestrator-launch.sh"]
+          env:
+            # --- 身份:用 downward API,保证重启后稳定 ---
+            - name: NODE_ID
+              valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
+            - name: NODE_IP
+              valueFrom: { fieldRef: { fieldPath: status.hostIP } }
+
+            # --- 角色与端口(和生产一致)---
+            - { name: ORCHESTRATOR_SERVICES,        value: "orchestrator,template-manager" }
+            - { name: GRPC_PORT,                   value: "9090" }
+            - { name: PROXY_PORT,                  value: "5007" }
+            - { name: SANDBOX_HYPERLOOP_PROXY_PORT, value: "5010" }
+
+            # --- 路径 ---
+            - { name: ORCHESTRATOR_BASE_PATH, value: "/data1/orchestrator" }
+            - { name: TMPDIR,                 value: "/data1/tmp" }
+            # 第一轮只用 local 持久卷。注意 api 的默认持久卷类型是 vepfs,
+            # 只改这里不够 —— api 侧也要改默认类型(见 40-control-plane.yaml)
+            - { name: PERSISTENT_VOLUME_MOUNTS, value: "local:/data1/orchestrator/volumes" }
+            - { name: SHARED_CHUNK_CACHE_PATH,  value: "" }
+
+            # --- 网络:和生产一致,也要和集群 pod/service CIDR 不冲突 ---
+            # 实测:pod 192.168.129.0/24 + service 10.84.0.0/16,都不碰 10.11/10.12
+            - { name: SANDBOXES_HOST_NETWORK_CIDR, value: "10.11.0.0/16" }
+            - { name: SANDBOXES_VRT_NETWORK_CIDR,  value: "10.12.0.0/16" }
+            # sandbox 默认拦掉所有私网。要让 sandbox 访问内网镜像源就加在这里。
+            # 生产开了五个大段;实验环境建议只放行真正需要的那个 /24
+            - { name: ALLOW_SANDBOX_INTERNAL_CIDRS, value: "" }
+
+            # --- 存储:新式 URL 风格(旧的散装 env 也支持,但建议用这个)---
+            # ⚠️ path-style 的 env 名是 S3_USE_PATH_STYLE,不是文档里的
+            #    AWS_S3_FORCE_PATH_STYLE —— 后者代码不读
+            # 实测生产 path-style=false 也能用,TOS 接受 virtual-host 寻址
+            - name: TEMPLATE_STORAGE_URL
+              valueFrom: { secretKeyRef: { name: e2b-storage, key: template-storage-url } }
+            - name: BUILD_CACHE_STORAGE_URL
+              valueFrom: { secretKeyRef: { name: e2b-storage, key: build-cache-storage-url } }
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom: { secretKeyRef: { name: e2b-storage, key: aws-access-key-id } }
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom: { secretKeyRef: { name: e2b-storage, key: aws-secret-access-key } }
+            - { name: AWS_REGION, value: "cn-hongkong" }
+
+            # --- 镜像仓库:artifacts-registry 包已被上游删除,
+            #     现在是 DOCKERHUB_REMOTE_REPOSITORY_PROVIDER ---
+            - { name: DOCKERHUB_REMOTE_REPOSITORY_PROVIDER, value: "Local" }
+
+            # --- 依赖 ---
+            - name: REDIS_URL
+              valueFrom: { secretKeyRef: { name: e2b-deps, key: redis-url } }
+            - { name: REDIS_CLUSTER_URL, value: "" }
+            # orchestrator 是指标的【写入】侧(api 那边只负责读)。
+            # 留空的后果实测过:sandbox_host_stats 和 sandbox_events 0 行。
+            # 配上之后 sandbox_host_stats 正常进数(实测 ~1 秒一个采样)。
+            #
+            # ⚠️ 这个连接串【管不到】sandbox_metrics_gauge / team_metrics_gauge /
+            #    team_metrics_sum —— 那三张表走的是另一条链路,见下面
+            #    OTEL_COLLECTOR_GRPC_ENDPOINT 的说明。只配这一个它们还是 0 行。
+            #    (sandbox_logs 又是第三条:Vector 直接写,不经 orchestrator)
+            #
+            # ⚠️ 必须用 ClusterIP,不能用 Service DNS 名 —— orchestrator 由
+            #    launcher 用 nsenter 进宿主机网络命名空间执行,那里解析不到
+            #    集群 DNS(见 01 文档 A8)。
+            #    但【路由是通的】:实测宿主机 netns 到 Service CIDR
+            #    (10.84.0.0/16)和 Pod IP 的 8123/9000 都可连。
+            #    A8 原来只说了"解析不到 Service DNS",容易被读成"到不了集群网络"
+            #    —— 实际只缺 DNS,路由没问题。
+            #
+            # ⚠️ ClusterIP 是 Service 创建时分配的,重建 Service 会变,
+            #    这里就得跟着改。更稳的做法是给 Service 写死 clusterIP,
+            #    或让 ClickHouse 以 hostPort 暴露(像 Vector 那样)。
+            - name: CLICKHOUSE_CONNECTION_STRING
+              value: "clickhouse://clickhouse:clickhouse@10.84.209.61:9000/default"
+
+            # --- 遥测 ---
+            # 留空 = 不导出遥测(telemetry.NewWithOptions 直接返回 noop client)。
+            # ⚠️ 但日志里每 10 秒会有一条 "failed to upload metrics: exporter
+            #    export timeout" —— 这是【已知无害噪音】,上游文档明确说过:
+            #    api 和 orchestrator 还会各自导出 e2b.* 业务指标(团队运行中/已创建
+            #    沙箱数、每个沙箱的 CPU/内存/磁盘),那两个 exporter 不走上面那个
+            #    noop 判断,没有 endpoint 就会超时。
+            #    见 embed/compose/README.md:"Expected log noise, all harmless"。
+            #    配上真实 collector 地址后这条就消失。
+            #
+            # ⚠️ 但"无害"只针对进程本身。实测(2026-11-09)它还有一个后果:
+            #    sandbox_metrics_gauge / team_metrics_gauge / team_metrics_sum
+            #    这三张表永远 0 行,因为它们的数据链路是
+            #      orchestrator/api ──OTLP──> OTel collector
+            #        ──> ClickHouse 的 metrics_gauge / metrics_sum(Null 引擎)
+            #        ──> 物化视图 ──> *_metrics_* 表
+            #    源表是 Null 引擎(写入即丢弃,只触发 MV),所以查源表永远 0 行,
+            #    看不出链路断在哪 —— 真正断点是这里没有 endpoint。
+            #    物化视图的筛选条件:
+            #      sandbox_metrics_gauge_mv  WHERE MetricName LIKE 'e2b.sandbox.%'
+            #      team_metrics_gauge_mv     WHERE MetricName LIKE 'e2b.team.%'
+            #      team_metrics_sum_mv       WHERE MetricName LIKE 'e2b.team.%'
+            #
+            #    要补这三张表 = 部署一个 OTel collector(带 clickhouse exporter)。
+            #    ⚠️ 和 Vector 同一个约束:collector 必须 hostNetwork + hostPort,
+            #       因为 orchestrator 在宿主机 netns 里解析不到集群 DNS(见 A8)。
+            #       或者照 CLICKHOUSE_CONNECTION_STRING 的办法填 ClusterIP。
+            - { name: OTEL_COLLECTOR_GRPC_ENDPOINT, value: "" }
+            # ⚠️ 只能是 localhost —— orchestrator 由 launcher 用 nsenter 进宿主机
+            #    网络命名空间执行,解析不到集群 Service DNS(实测,见 01 文档 A8)。
+            #    对端是 60-vector.yaml 的 hostNetwork DaemonSet(hostPort 30006)。
+            #    端口沿用生产的 logs_proxy_port=30006。
+            - { name: LOGS_COLLECTOR_ADDRESS,       value: "http://localhost:30006" }
+            # OTEL_TRACING_PRINT 已删 —— 用 strings 核对生产二进制,
+            # 这个名字在 orchestrator 里不存在(连裸字符串都没有),设了不生效
+
+            # --- feature flag:key 为空 → 走离线默认值。
+            #     真正决定模式的是 key 空不空,不是 LAUNCH_DARKLY_ENABLE
+            #     (后者在生产 job 里有,但找不到读它的 Go 实现)---
+            - { name: LAUNCH_DARKLY_API_KEY, value: "" }
+            # ⚠️ ENVIRONMENT 在离线模式下还会影响 NFS/template/snapshot 等默认 flag。
+            #    生产用的是 dev(即使跑的是生产负载)。切换环境名要一起固定这些行为。
+            - { name: ENVIRONMENT, value: "dev" }
+            - { name: LOG_LEVEL,   value: "debug" }
+
+          resources:
+            requests:
+              # ③ hugepages 是不可超分资源,request 必须等于 limit。
+              #    不写 request 的话 kubelet 会把 pod 的 hugepages 限制成 0。
+              #    memory 和 hugepages-2Mi 分开计算:hugepage 那部分已被内核
+              #    从常规内存划走,memory 只需覆盖 orchestrator 进程自身开销
+              hugepages-2Mi: 900Gi
+              memory: 8Gi
+              cpu: "2"
+            limits:
+              hugepages-2Mi: 900Gi
+              memory: 16Gi
+
+          volumeMounts:
+            - { name: host-root,    mountPath: /host }
+            - { name: scripts,      mountPath: /opt/e2b }
+            # sandbox cgroup 清理需要(launcher 的 sweep 逻辑)
+            - { name: host-cgroup,  mountPath: /sys/fs/cgroup }
+            # hugetlbfs。⚠️ 这个挂载是否必需没验证 —— 取决于 orchestrator 是
+            # 直接 mmap 匿名 hugepage 还是走 hugetlbfs 文件。生产的 init-client.sh
+            # 里有 `mount -t hugetlbfs none /mnt/hugepages`,所以先留着
+            - { name: hugepages,    mountPath: /mnt/hugepages }
+
+          ports:
+            - { name: grpc,      containerPort: 9090, hostPort: 9090, protocol: TCP }
+            - { name: proxy,     containerPort: 5007, hostPort: 5007, protocol: TCP }
+            - { name: hyperloop, containerPort: 5010, hostPort: 5010, protocol: TCP }
+
+          readinessProbe:
+            httpGet: { path: /health, port: 9090 }
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /health, port: 9090 }
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            failureThreshold: 6
+
+      volumes:
+        - name: host-root
+          hostPath: { path: / }
+        - name: host-cgroup
+          hostPath: { path: /sys/fs/cgroup }
+        - name: hugepages
+          emptyDir: { medium: HugePages }
+        - name: scripts
+          configMap:
+            name: e2b-host-setup
+            defaultMode: 0755

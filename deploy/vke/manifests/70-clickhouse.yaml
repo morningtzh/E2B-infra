@@ -1,0 +1,229 @@
+# ClickHouse(单节点)—— sandbox 日志读、sandbox/team metrics、sandbox events
+#
+# ⚠️ 这个文件是【可选】的,第一轮冒烟不需要:
+#   orchestrator / api 的 CLICKHOUSE_CONNECTION_STRING 留空也能起,
+#   建 sandbox、跑命令、pause/resume 都不依赖它。
+#   它决定的是这几个功能能不能用:
+#     · GET /sandboxes/:id/logs        (需要 LOGS_READ_CONFIG=true 读 sandbox_logs 表)
+#     · sandbox metrics / team metrics
+#     · sandbox events
+#   生产用的是托管 ClickHouse。实验环境先用单节点自建,够验证链路。
+#
+# ── 两处和上游 embed 不一样,都是必须改的 ──────────────────────────
+#
+# ① listen_host 必须是 0.0.0.0,不能照抄 embed 的 127.0.0.1。
+#    embed 是单 pod 多容器(Vector 和 ClickHouse 在同一个 pod 里走 loopback),
+#    我们这里 Vector 是独立的 DaemonSet,跨 pod 访问,loopback 不通。
+#
+# ② remote_servers 里必须有一个叫 `cluster` 的集群。
+#    不是可选项 —— 迁移文件里的表是这么建的:
+#      CREATE TABLE sandbox_logs AS sandbox_logs_local
+#        ENGINE = Distributed('cluster', currentDatabase(), 'sandbox_logs_local', xxHash64(team_id));
+#    `cluster` 这个名字是写死在 SQL 里的(grep 过全部 30 个迁移文件,
+#    只出现 Distributed('cluster'),且没有任何 ON CLUSTER 用法)。
+#    没有这个定义,建表就会失败。单节点时它指向自己。
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: clickhouse-config
+  namespace: e2b-experiment
+data:
+  config.xml: |
+    <?xml version="1.0"?>
+    <clickhouse>
+        <!-- 关机等待,给未完成的查询留时间。
+             见 ClickHouse PR #77515,这两项文档里没写 -->
+        <shutdown_wait_unfinished>60</shutdown_wait_unfinished>
+        <shutdown_wait_unfinished_queries>1</shutdown_wait_unfinished_queries>
+
+        <!-- 默认会用到 90% 内存,压到 80% 稳一点 -->
+        <max_server_memory_usage_to_ram_ratio>0.8</max_server_memory_usage_to_ram_ratio>
+
+        <default_replica_path>/var/lib/clickhouse/tables/{shard}/{database}/{table}</default_replica_path>
+
+        <!-- 见文件头 ②:`cluster` 这个名字写死在迁移 SQL 里 -->
+        <remote_servers replace="true">
+            <cluster>
+                <shard>
+                    <replica>
+                        <host>localhost</host>
+                        <port>9000</port>
+                        <user>clickhouse</user>
+                        <password>clickhouse</password>
+                    </replica>
+                </shard>
+            </cluster>
+        </remote_servers>
+
+        <!-- 见文件头 ①:跨 pod 访问,不能是 127.0.0.1 -->
+        <listen_host>0.0.0.0</listen_host>
+        <tcp_port>9000</tcp_port>
+        <http_port>8123</http_port>
+    </clickhouse>
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: clickhouse
+  namespace: e2b-experiment
+spec:
+  selector: { app.kubernetes.io/name: clickhouse }
+  ports:
+    - { name: http,   port: 8123, targetPort: 8123 }
+    - { name: native, port: 9000, targetPort: 9000 }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: clickhouse
+  namespace: e2b-experiment
+  labels:
+    app.kubernetes.io/name: clickhouse
+spec:
+  serviceName: clickhouse
+  replicas: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: clickhouse }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: clickhouse }
+    spec:
+      # 不加 toleration —— 让它留在普通 ECS 节点上。
+      # EBM 的内存要留给 sandbox 的 hugepage。
+      containers:
+        - name: clickhouse
+          image: clickhouse/clickhouse-server:25.8.30.16
+          env:
+            # 用户名密码和迁移 Job / Vector sink 里写的要一致。
+            # 实验环境用弱口令可以接受:Service 只在集群内,没有 NodePort/Ingress。
+            # 真要收紧就改成 Secret 引用,三处(这里、Job、Vector 配置)一起改。
+            - { name: CLICKHOUSE_USER,     value: clickhouse }
+            - { name: CLICKHOUSE_PASSWORD, value: clickhouse }
+            - { name: CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT, value: "1" }
+          ports:
+            - { name: http,   containerPort: 8123 }
+            - { name: native, containerPort: 9000 }
+          volumeMounts:
+            - { name: data,   mountPath: /var/lib/clickhouse }
+            - { name: config, mountPath: /etc/clickhouse-server/config.d/config.xml, subPath: config.xml }
+          startupProbe:
+            exec:
+              command: ["clickhouse-client","--user","clickhouse","--password","clickhouse","--query","SELECT 1"]
+            periodSeconds: 5
+            failureThreshold: 36
+          livenessProbe:
+            httpGet: { path: /ping, port: 8123 }
+            periodSeconds: 20
+            failureThreshold: 6
+          resources:
+            requests: { cpu: "1", memory: 4Gi }
+            limits:   { memory: 12Gi }
+      volumes:
+        - name: config
+          configMap: { name: clickhouse-config }
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        # 集群里只有 ebs-ssd 一个 StorageClass,而且不是 default,
+        # 所以必须显式写出来
+        storageClassName: ebs-ssd
+        resources:
+          requests:
+            storage: 100Gi
+---
+# 迁移 Job —— 自己记版本,因为迁移 SQL 不幂等
+#
+# ⚠️ 为什么不用官方 clickhouse-migrator 镜像:relay 里没有这个镜像
+#    (用有凭据的机器核对过 e2b/clickhouse-migrator 的 :2026.30.hugepage
+#     和 :main,都不存在)。
+#
+# ⚠️ 为什么必须自己记版本:实测 69 条 Up 语句里有 24 条没有 IF NOT EXISTS
+#    (CREATE TABLE metrics_gauge_local、CREATE MATERIALIZED VIEW、
+#     ALTER TABLE ... MATERIALIZE INDEX 等)。重跑会报 TABLE_ALREADY_EXISTS。
+#    所以这里建一张 schema_migrations 表,按文件名跳过已执行的。
+#
+# 和 goose 的差别:没有 Down、没有校验和、没有并发锁。
+# 单集群手工执行够用;将来要做 CI 自动迁移,建议改回官方 migrator
+# (从 packages/clickhouse/Dockerfile 自己构建一个)。
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: clickhouse-migrator
+  namespace: e2b-experiment
+spec:
+  backoffLimit: 2
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: migrator
+          image: clickhouse/clickhouse-server:25.8.30.16
+          env:
+            - { name: CH_HOST, value: "clickhouse.e2b-experiment.svc.cluster.local" }
+            - { name: CH_USER, value: "clickhouse" }
+            - { name: CH_PASS, value: "clickhouse" }
+          command:
+            - /bin/bash
+            - -c
+            - |
+              set -uo pipefail
+              CH="clickhouse-client --host $CH_HOST --user $CH_USER --password $CH_PASS"
+
+              echo "等 ClickHouse 就绪..."
+              for i in $(seq 1 60); do
+                $CH --query "SELECT 1" >/dev/null 2>&1 && break
+                [ "$i" = 60 ] && { echo "FIX: ClickHouse 60 次重试仍不可达,检查 StatefulSet 状态"; exit 1; }
+                sleep 5
+              done
+              echo "ClickHouse 已就绪"
+
+              # 版本表。这张是我们自己加的,不是 E2B 的 schema
+              $CH --query "
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                  version String,
+                  applied_at DateTime DEFAULT now()
+                ) ENGINE = MergeTree ORDER BY version
+              " || { echo "FIX: 建 schema_migrations 失败"; exit 1; }
+
+              applied=0; skipped=0; failed=0
+              for f in $(ls /migrations/*.sql | sort); do
+                v="$(basename "$f")"
+                n="$($CH --query "SELECT count() FROM schema_migrations WHERE version = '$v'" 2>/dev/null)"
+                if [ "${n:-0}" != "0" ]; then
+                  skipped=$((skipped+1))
+                  continue
+                fi
+                echo "--> $v"
+                # --multiquery:文件里是分号分隔的多条语句
+                if $CH --multiquery < "$f"; then
+                  $CH --query "INSERT INTO schema_migrations (version) VALUES ('$v')"
+                  applied=$((applied+1))
+                else
+                  echo "FAIL $v"
+                  failed=$((failed+1))
+                  break   # 迁移有顺序依赖,一条失败就停,不要继续
+                fi
+              done
+
+              echo "----"
+              echo "新执行 $applied / 跳过 $skipped / 失败 $failed"
+              if [ "$failed" != "0" ]; then
+                echo "FIX: 看上面 FAIL 那条的报错。注意这些语句不幂等 ——"
+                echo "     如果是 TABLE_ALREADY_EXISTS,说明之前执行过但没记进"
+                echo "     schema_migrations,手工补一条 INSERT 再重跑"
+                exit 1
+              fi
+
+              echo "=== 建出来的表 ==="
+              $CH --query "SELECT name FROM system.tables WHERE database = 'default' ORDER BY name FORMAT TSV"
+          volumeMounts:
+            - { name: migrations, mountPath: /migrations }
+          resources:
+            requests: { cpu: 200m, memory: 256Mi }
+            limits:   { memory: 1Gi }
+      volumes:
+        - name: migrations
+          configMap: { name: clickhouse-migrations }

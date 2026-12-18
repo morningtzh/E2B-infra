@@ -1,0 +1,248 @@
+# Vector —— sandbox / template-build 日志采集
+#
+# 为什么必须自己部署:sandbox 日志【不走容器 stdout】,VKE 的日志服务采集不到。
+# 链路是:
+#   sandbox 内的 envd
+#     → HTTP POST 到 orchestrator 的 hyperloop proxy(MMDS 下发的地址,
+#       http://<OrchestratorInSandboxIPAddress>/logs)
+#     → orchestrator 转发到 LOGS_COLLECTOR_ADDRESS
+#     → Vector [sources.http_server]
+#     → sink
+# VKE 日志服务能收的只有 api / client-proxy 的容器 stdout,业务上真正要查的
+# (sandbox 日志、模板构建日志)全在上面这条链路里。
+#
+# ⚠️ 为什么是 hostNetwork + hostPort,不是普通 Deployment + Service:
+#   orchestrator 由 launcher 用 `nsenter -t 1 -n` 进【宿主机网络命名空间】执行,
+#   读的是宿主机的 /etc/resolv.conf。实测(2026-11-09):
+#     pod 里     nameserver 10.84.0.10      (coredns,能解析 *.svc.cluster.local)
+#     宿主机里   nameserver 100.96.0.2/.3   (云厂商 DNS,解析不了集群 Service)
+#   所以 orchestrator 填 `vector.e2b-experiment.svc.cluster.local` 会解析失败。
+#   生产 Nomad 环境用的就是 `http://localhost:30006` —— hostPort 正好对上。
+#   详见 01 文档 A8。
+#
+# 端口沿用生产:30006(iac/provider-gcp/main.tf 的 logs_proxy_port)
+# 健康检查端口 44313 只监听 127.0.0.1,不占节点端口冲突面。
+#
+# ⚠️ sink 现在是 console —— 实验集群还没有 ClickHouse 也没有 Loki。
+#    日志会进 Vector 容器的 stdout,用 `kubectl logs -l app=vector` 看。
+#    这够验证"链路通不通",但 api 的日志读接口(GET /sandboxes/:id/logs)
+#    读不到东西 —— 那个要么读 ClickHouse(LOGS_READ_CONFIG=true)
+#    要么读 Loki(默认)。要开那个接口就 apply 70-clickhouse.yaml,
+#    再把下面 clickhouse sink 的注释打开、console sink 注掉。
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vector-config
+  namespace: e2b-experiment
+data:
+  vector.toml: |
+    data_dir = "/var/lib/vector"
+
+    [api]
+    enabled = true
+    address = "127.0.0.1:44313"
+
+    # envd / orchestrator / template-manager 都 POST 到这里
+    [sources.http_server]
+    type = "http_server"
+    address = "0.0.0.0:30006"
+    encoding = "ndjson"
+    path_key = "_path"
+
+    # 字段规范化。上游 embed 和生产 iac 两份 vector.toml 的这段几乎一样,
+    # 这里按上游 embed 的版本(多了 instanceID 的空值判断)。
+    [transforms.add_source_http_server]
+    type = "remap"
+    inputs = ["http_server"]
+    source = """
+    del(."_path")
+    if (!exists(.sandboxID) || .sandboxID == null) && exists(.instanceID) && .instanceID != null {
+      .sandboxID = .instanceID
+    }
+    .timestamp = parse_timestamp(.timestamp, format: "%+") ?? now()
+    if exists(.sandbox_id) { .sandboxID = .sandbox_id }
+    if exists(.build_id)   { .buildID   = .build_id }
+    if exists(.env_id)     { .envID     = .env_id }
+    if exists(.team_id)    { .teamID    = .team_id }
+    if exists(."template.id") { .templateID = ."template.id"; del(."template.id") }
+    if exists(."sandbox.id")  { .sandboxID  = ."sandbox.id";  del(."sandbox.id") }
+    if exists(."build.id")    { .buildID    = ."build.id";    del(."build.id") }
+    if exists(."env.id")      { .envID      = ."env.id";      del(."env.id") }
+    if exists(."team.id")     { .teamID     = ."team.id";     del(."team.id") }
+
+    if !exists(.envID)     { .envID     = "unknown" }
+    if !exists(.category)  { .category  = "default" }
+    if !exists(.teamID)    { .teamID    = "unknown" }
+    if !exists(.sandboxID) { .sandboxID = "unknown" }
+    if !exists(.buildID)   { .buildID   = "unknown" }
+    if !exists(.service) {
+      if exists(.service_name) && .service_name != null {
+        .service = .service_name
+      } else {
+        .service = "envd"
+      }
+    }
+    """
+
+    # 生产把 internal=true 的日志单独打到 Grafana,所以那边需要 route。
+    # 我们这里不区分,只需要把标记去掉 —— 用 route 会留一个没有消费者的
+    # 分支,Vector 启动时报 WARN "Transform internal_routing.internal has
+    # no consumers"。直接 remap 掉,不用 route。
+    [transforms.remove_internal]
+    type = "remap"
+    inputs = ["add_source_http_server"]
+    source = '''
+    del(.internal)
+    '''
+
+    # ── console sink 已停用 ───────────────────────────────────────
+    # 第一轮用它验链路(POST / → 200 → 记录出现在 kubectl logs),已验过。
+    # 现在 ClickHouse 已部署,改走下面的 clickhouse sink,api 的
+    # GET /sandboxes/:id/logs 才能读到东西(LOGS_READ_CONFIG=true)。
+    # 要回退排查就把这段取消注释、把 clickhouse sink 注掉。
+    # [sinks.console]
+    # type = "console"
+    # inputs = ["remove_internal"]
+    # encoding.codec = "json"
+
+    # ── 有 ClickHouse 之后:换成下面这段(并注掉上面的 console)──────
+    # 这段 remap 产出 sandbox_logs 表的 11 列,规则和 E2B 自己的 collector 一致:
+    #   team_id 不是 UUID 的行丢掉;没有 sandbox_id 的行丢掉,
+    #   除非是 template-manager 的构建行(api 按 template+build 查,存在
+    #   "unknown" 沙箱下)。
+    #
+    [transforms.sandbox_logs_rows]
+    type = "remap"
+    inputs = ["remove_internal"]
+    drop_on_error = true
+    drop_on_abort = true
+    source = '''
+    raw = encode_json(.)
+    team_id = string(.teamID) ?? ""
+    if length(team_id) != 36 || !match(team_id, r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}') {
+      abort
+    }
+    service = string(.service) ?? ""
+    if service == "" { service = string(.service_name) ?? "" }
+    if service == "" { service = "envd" }
+    category = string(.category) ?? ""
+    if category == "" { category = "default" }
+    template_id = string(.template_id) ?? ""
+    if template_id == "" { template_id = string(.templateID) ?? "" }
+    if template_id == "" { template_id = string(.envID) ?? "" }
+    if template_id == "unknown" { template_id = "" }
+    build_id = string(.buildID) ?? ""
+    if build_id == "unknown" { build_id = "" }
+    sandbox_id = string(.sandbox_id) ?? ""
+    if sandbox_id == "" { sandbox_id = string(.sandboxID) ?? "" }
+    if sandbox_id == "" { sandbox_id = string(.instanceID) ?? "" }
+    if sandbox_id == "" || sandbox_id == "unknown" {
+      if service != "template-manager" || build_id == "" { abort }
+      sandbox_id = "unknown"
+    }
+    message = string(.message) ?? ""
+    if message == "" { message = raw }
+    level = downcase(string(.level) ?? "")
+    ts = timestamp(.timestamp) ?? now()
+    secs = to_unix_timestamp(ts)
+    if secs > 9223372036 || secs < -2208988800 { ts = now() }
+    promoted = ["timestamp","message","level","team_id","teamID","sandbox_id","sandboxID","instanceID",
+                "template_id","templateID","envID","env_id","build_id","buildID","service","service_name","category"]
+    fields = {}
+    for_each(object(.)) -> |key, value| {
+      if !includes(promoted, key) {
+        fields = set!(fields, [key], to_string(value) ?? encode_json(value))
+      }
+    }
+    . = {
+      "timestamp": ts, "team_id": team_id, "sandbox_id": sandbox_id,
+      "template_id": template_id, "build_id": build_id, "service": service,
+      "category": category, "level": level, "message": message,
+      "raw": raw, "fields": encode_json(fields),
+    }
+    '''
+
+    # Vector 是普通 pod,集群 DNS 可用,所以这里【可以】用 Service 名
+    # (orchestrator 不行,见文件头说明)
+    [sinks.clickhouse_sandbox_logs]
+    type = "clickhouse"
+    inputs = ["sandbox_logs_rows"]
+    endpoint = "http://clickhouse.e2b-experiment.svc.cluster.local:8123"
+    database = "default"
+    table = "sandbox_logs"
+    auth.strategy = "basic"
+    auth.user = "clickhouse"
+    auth.password = "clickhouse"
+    date_time_best_effort = true
+    skip_unknown_fields = false
+    compression = "gzip"
+    batch.timeout_secs = 1
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: vector
+  namespace: e2b-experiment
+  labels:
+    app.kubernetes.io/name: vector
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: vector
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: vector
+    spec:
+      # 每个节点都要有 —— orchestrator 在 EBM 上,api/client-proxy 在普通节点上,
+      # 两边都用 localhost:30006 上报
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+
+      # 容忍 sandbox 节点的 taint,否则 EBM 上没有 Vector,
+      # orchestrator 的日志上报会连不上(connection refused)
+      tolerations:
+        - key: e2b.dev/sandbox
+          operator: Equal
+          value: "true"
+          effect: NoSchedule
+
+      containers:
+        - name: vector
+          image: timberio/vector:0.51.1-alpine
+          args: ["--config", "/etc/vector/vector.toml"]
+          env:
+            - { name: VECTOR_LOG, value: "warn" }
+            # ⚠️ 必须限制线程数。Vector 默认 --threads = 可用核数,
+            #    sandbox 节点是 384 核 → 384 个处理线程,启动就被 OOMKilled
+            #    (exit 137,日志里只有一条无关的 WARN,看不出原因)。
+            #    控制面节点 8 核不会触发,所以这是个"只在大机器上出现"的故障。
+            #    日志量很小(只有 sandbox / 模板构建日志),4 个线程够用。
+            - { name: VECTOR_THREADS, value: "4" }
+          ports:
+            - { name: http, containerPort: 30006, hostPort: 30006, protocol: TCP }
+          volumeMounts:
+            - { name: config, mountPath: /etc/vector/vector.toml, subPath: vector.toml }
+            - { name: data,   mountPath: /var/lib/vector }
+          # 健康检查走 Vector 自己的 API(只监听 127.0.0.1)
+          startupProbe:
+            httpGet: { host: 127.0.0.1, port: 44313, path: /health }
+            periodSeconds: 5
+            failureThreshold: 24
+          livenessProbe:
+            httpGet: { host: 127.0.0.1, port: 44313, path: /health }
+            periodSeconds: 20
+            failureThreshold: 6
+          resources:
+            requests: { cpu: 200m, memory: 256Mi }
+            limits:   { memory: 1Gi }
+
+      volumes:
+        - name: config
+          configMap:
+            name: vector-config
+        # Vector 的磁盘缓冲/检查点。用 hostPath 而不是 emptyDir,
+        # 这样 pod 重启不丢未发送的日志
+        - name: data
+          hostPath: { path: /var/lib/e2b/vector, type: DirectoryOrCreate }

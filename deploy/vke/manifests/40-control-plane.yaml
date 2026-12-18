@@ -1,0 +1,286 @@
+# 控制面:api + client-proxy(跑在普通 ECS 节点池上,不需要 KVM)
+#
+# ⚠️ 部署前必须替换:
+#   <VCR_REGISTRY>/e2b/api:2026.30.hugepage           —— api 镜像
+#   <VCR_REGISTRY>/e2b/db-migrator:2026.30.hugepage   —— db-migrator 镜像(和 api 同版本,api 的 prestart 依赖它)
+#   <VCR_REGISTRY>/e2b/client-proxy:2026.30.hugepage  —— client-proxy 镜像
+#
+# 镜像地址已填实(三个都在 relay 里,已用有凭据的机器核对存在)。
+# 剩下要填的只有 50-secrets.yaml 里的 PG / Redis 两组值。
+# sandbox 对外域名不在这里配 —— 原先那个 SANDBOX_DOMAIN 占位符对应的
+# env 名并不存在,见下面"本地 cluster"一节。
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: e2b-experiment
+  labels: { app.kubernetes.io/name: api }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: api }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: api }
+    spec:
+      serviceAccountName: e2b-api        # 需要 pods list 权限,见 10-namespace-rbac.yaml
+      # ⚠️ 别漏:缺这个的表现是 initContainer 拉不到镜像,报
+      #    "invalid_token: authorization failed" —— 不是 401,因为根本没带凭据,
+      #    仓库发了个匿名 token 然后拒掉。很容易误判成凭据过期。
+      imagePullSecrets:
+        - name: cr-volces
+
+      # 不要调度到 EBM 节点上(那里留给 sandbox)。
+      # EBM 池打了 taint,api 没有对应 toleration,所以自然不会去 —— 这里不用再加约束。
+      # 但如果将来 EBM 池取消 taint,要在这里加 nodeAffinity 排除。
+
+      initContainers:
+        # db-migrator 必须在 api 之前跑完。
+        # ⚠️ 实验库的 schema 要和 api 版本对齐:生产 api 声明的 migration
+        #    timestamp 是 20261023112902,用错版本的 migrator 会对不上
+        - name: db-migrator
+          image: <VCR_REGISTRY>/e2b/db-migrator:2026.30.hugepage
+          env:
+            - name: POSTGRES_CONNECTION_STRING
+              valueFrom: { secretKeyRef: { name: e2b-deps, key: postgres-connection-string } }
+          resources:
+            # ⚠️ initContainer 的 request 会参与调度(有效请求 =
+            #    max(单个 init 请求, 主容器请求之和)),所以这里给大了会
+            #    直接抬高整个 pod 的排布门槛。这是个一次性迁移任务,100m 够。
+            requests: { cpu: 100m, memory: 128Mi }
+            limits:   { memory: 512Mi }
+
+      containers:
+        - name: api
+          image: <VCR_REGISTRY>/e2b/api:2026.30.hugepage
+          args: ["--port", "3000"]
+          env:
+            - name: NODE_ID
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+
+            # --- k8s 服务发现 ---
+            # 已在生产源码(a3231170e / 061e6bd06)上核验:node discovery 和
+            # template builder discovery 两个平面都支持 kubernetes
+            - { name: SERVICE_DISCOVERY_PROVIDER, value: "kubernetes" }
+            - { name: K8S_NAMESPACE,              value: "e2b-experiment" }
+            # ⚠️ 留空 = 用 pod 自己的 ServiceAccount(in-cluster)。
+            #    非空时源码走 Google ADC 身份,不是通用 kubeconfig 入口
+            - { name: K8S_API_ENDPOINT,           value: "" }
+            # ⚠️ 两个 selector 指向同一组 pod —— 生产是合并角色,
+            #    而一个 label key 不能有两个值,所以默认值
+            #    (app.kubernetes.io/name=orchestrator / =template-manager)用不了
+            - { name: K8S_ORCHESTRATOR_POD_LABEL_SELECTOR,     value: "e2b.dev/role=orchestrator" }
+            - { name: K8S_TEMPLATE_MANAGER_POD_LABEL_SELECTOR, value: "e2b.dev/role=orchestrator" }
+            # ⚠️ 必须和 orchestrator 的 GRPC_PORT 一致。默认值是 5008,
+            #    生产用 9090,不设的话 api 会去连 5008
+            - { name: ORCHESTRATOR_PORT,       value: "9090" }
+            - { name: ORCHESTRATOR_PROXY_PORT, value: "5007" }
+
+            # --- 端口 ---
+            # ⚠️ 名字是 API_INTERNAL_GRPC_PORT,不是 API_GRPC_PORT。
+            #    用 strings 核对过生产 api 二进制:API_GRPC_PORT 不存在。
+            #    另有 API_EDGE_GRPC_PORT(默认 5109),这里用不到。
+            - { name: API_INTERNAL_GRPC_PORT, value: "5009" }
+
+            # --- 依赖 ---
+            - name: POSTGRES_CONNECTION_STRING
+              valueFrom: { secretKeyRef: { name: e2b-deps, key: postgres-connection-string } }
+            - name: REDIS_URL
+              valueFrom: { secretKeyRef: { name: e2b-deps, key: redis-url } }
+            - { name: REDIS_CLUSTER_URL, value: "" }
+            # ⚠️ 这个【不能留空】。api 在 NewAPIStore 里有一条二选一的运行时校验:
+            #      noLogStoreError(lokiURL, clickhouseConnectionString)
+            #      → 两个都空就 FATAL "no log store configured"
+            #    源码注释原文:"LOKI_URL used to be required ... now that it is
+            #    optional, starting with neither would only turn every log read
+            #    into a 500, so it is refused at startup instead."
+            #    所以要么配 ClickHouse,要么部署 Loki,不能两个都不要。
+            #    这也修正了 01 文档 D4:约束没消失,只是从 struct tag 的 required
+            #    变成了运行时的二选一校验 —— 查 tag 查不出来。
+            #
+            # api 是普通 pod,集群 DNS 可用,所以这里能用 Service 名
+            #(orchestrator 不行,见 01 文档 A8)
+            - name: CLICKHOUSE_CONNECTION_STRING
+              value: "clickhouse://clickhouse:clickhouse@clickhouse.e2b-experiment.svc.cluster.local:9000/default"
+            # 读路径走 ClickHouse 的 sandbox_logs 表(默认 false = 读 Loki,而我们没有 Loki)
+            - { name: LOGS_READ_CONFIG, value: "true" }
+            - { name: LOKI_URL, value: "" }
+
+            # --- secrets ---
+            - name: ADMIN_TOKEN
+              valueFrom: { secretKeyRef: { name: e2b-api-secrets, key: admin-token } }
+            - name: SANDBOX_ACCESS_TOKEN_HASH_SEED
+              valueFrom: { secretKeyRef: { name: e2b-api-secrets, key: sandbox-access-token-hash-seed } }
+
+            # --- 存储:api 侧不需要 ---
+            # 用 strings 核对生产 api 二进制:TEMPLATE_STORAGE_URL /
+            # TEMPLATE_BUCKET_NAME / S3_USE_PATH_STYLE 全部不存在,也没有
+            # gocloud.dev/blob 的 s3blob/gcsblob driver。模板读写全在
+            # orchestrator(含 template-manager 角色)那一侧。
+            # 所以这里原来那四个 env 是我凭推测加的,已删。
+
+            # --- 本地 cluster ---
+            # ⚠️ LOCAL_CLUSTER_ENDPOINT / _TOKEN / _SANDBOX_PROXY_DOMAIN
+            #    这三个名字在生产 api 二进制里【都不存在】,是我凭推测写的,已删。
+            #
+            # 真实机制(已在源码核对):本地 cluster 不是 DB 行,而是代码里
+            # 直接注入的 uuid.Nil —— clusters_sync.go 的 localClusterConfig()
+            # 返回 {ID: consts.LocalClusterID(=uuid.Nil), EndpointTls: false,
+            # SandboxProxyDomain: nil}。每个取 cluster 的地方都先判
+            # `team.ClusterID != nil`,所以 teams.cluster_id 留 NULL 就是
+            # "用本地 cluster"。
+            #    → 不需要往 clusters 表插行,也不需要绑 cluster_id
+            #
+            # api 侧真实存在的相关 env 只有:
+            #   LOCAL_ORCHESTRATOR_ADDRESS (默认 127.0.0.1:5008)
+            #   DOMAIN_NAME                (API 自身对外域名,用于 volume token
+            #                               audience 等,不是 sandbox 代理域名)
+            - { name: DOMAIN_NAME, value: "" }
+
+            # --- 持久卷访问令牌 ---
+            # ⚠️ VOLUME_TOKEN_ENABLED 的 envDefault 是 "true",而其余四个签名参数
+            #    (ISSUER / SIGNING_METHOD / SIGNING_KEY / SIGNING_KEY_NAME)没有默认值。
+            #    所以什么都不配时 api 会在启动时 FATAL:
+            #      "VOLUME_TOKEN_ENABLED is set but the following are missing: ..."
+            #    这是个"默认开启但默认配置不完整"的组合,开箱即崩。
+            #
+            # 设 false 是上游设计的用法,源码注释原文:
+            #   "Set to false when volumes are disabled so the signing env vars
+            #    may be omitted entirely."
+            #
+            # ⚠️ 代价:POST /volumes(volume_create.go:50)和 GET /volumes/:id
+            #    (volume_get.go:26)会返回 501 Not Implemented。
+            #    也就是说下面配的持久卷后端是就绪的,但【通过 API 创建持久卷用不了】。
+            #    要开这个功能,就得把四个签名参数配齐(JWT 签发者 + 签名算法 + 私钥 + 密钥名)。
+            #    sandbox 的建模板 / 启动 / 执行 / pause-resume 都不依赖它。
+            - { name: VOLUME_TOKEN_ENABLED, value: "false" }
+
+            # --- 持久卷默认类型 ---
+            # ⚠️ api 的默认是 vepfs。orchestrator 侧只配 local 是不够的,
+            #    这里也要改,否则 api 会要求 orchestrator 挂一个它没有的后端
+            - { name: DEFAULT_PERSISTENT_VOLUME_TYPE, value: "local" }
+
+            - { name: LAUNCH_DARKLY_API_KEY, value: "" }
+            - { name: ENVIRONMENT, value: "dev" }
+            - { name: GIN_MODE,    value: "release" }
+            - { name: OTEL_COLLECTOR_GRPC_ENDPOINT, value: "" }
+            # Vector 是 hostNetwork DaemonSet,每个节点都有,所以 localhost 可达。
+            # api 是普通 pod,用 Service 名也行,但 localhost 少一跳、和生产一致。
+            - { name: LOGS_COLLECTOR_ADDRESS,       value: "http://localhost:30006" }
+
+          ports:
+            - { name: http, containerPort: 3000 }
+            - { name: grpc, containerPort: 5009 }
+          resources:
+            # ⚠️ 这个值按本集群实测定的,不是从生产抄的 ——
+            #    生产 Nomad 的 resources.cpu 单位是 MHz 不是毫核
+            #    (cpu = cpu_count * 1000 → 1000MHz ≈ 0.42 核 @2.4GHz),
+            #    不能直接当 k8s 的 request 读。
+            #    实测同类 Go 服务空载:orchestrator 17m、metrics-server 4m。
+            #    200m 留了十倍余量;不设 cpu limit,峰值可以突发。
+            #    【接真实流量前要按压测结果重新定】
+            requests: { cpu: 200m, memory: 2Gi }
+            limits:   { memory: 8Gi }
+          readinessProbe:
+            httpGet: { path: /health, port: 3000 }
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /health, port: 3000 }
+            initialDelaySeconds: 30
+            periodSeconds: 15
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  namespace: e2b-experiment
+spec:
+  selector: { app.kubernetes.io/name: api }
+  ports:
+    - { name: http, port: 3000, targetPort: 3000 }
+---
+# internal gRPC 单独一个 Service —— client-proxy 连这个。
+# 名字和生产的 Consul 服务名对齐,迁移时只换域名后缀:
+#   api-internal-grpc.service.consul:5009
+#   → api-internal-grpc.e2b-experiment.svc.cluster.local:5009
+apiVersion: v1
+kind: Service
+metadata:
+  name: api-internal-grpc
+  namespace: e2b-experiment
+spec:
+  selector: { app.kubernetes.io/name: api }
+  ports:
+    - { name: grpc, port: 5009, targetPort: 5009 }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: client-proxy
+  namespace: e2b-experiment
+  labels: { app.kubernetes.io/name: client-proxy }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: client-proxy }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: client-proxy }
+    spec:
+      imagePullSecrets:
+        - name: cr-volces
+      containers:
+        - name: client-proxy
+          image: <VCR_REGISTRY>/e2b/client-proxy:2026.30.hugepage
+          env:
+            - name: NODE_ID
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - name: NODE_IP
+              valueFrom: { fieldRef: { fieldPath: status.podIP } }
+
+            - { name: HEALTH_PORT, value: "3001" }
+            - { name: PROXY_PORT,  value: "3002" }
+
+            # ✅ 实测生产用的就是这套新式配置(不是 SD_ORCHESTRATOR_PROVIDER=DNS)。
+            #    迁移只需把 Consul DNS 名换成 k8s Service DNS
+            - { name: API_INTERNAL_GRPC_ADDRESS, value: "api-internal-grpc.e2b-experiment.svc.cluster.local:5009" }
+
+            - { name: ORCHESTRATOR_PORT,       value: "9090" }
+            - { name: ORCHESTRATOR_PROXY_PORT, value: "5007" }
+
+            - name: REDIS_URL
+              valueFrom: { secretKeyRef: { name: e2b-deps, key: redis-url } }
+            - { name: REDIS_CLUSTER_URL, value: "" }
+
+            - { name: LAUNCH_DARKLY_API_KEY, value: "" }
+            - { name: ENVIRONMENT, value: "dev" }
+            - { name: OTEL_COLLECTOR_GRPC_ENDPOINT, value: "" }
+            # LOGS_COLLECTOR_ADDRESS / LOKI_URL 不在这里 ——
+            # 用 strings 核对生产 client-proxy 二进制:两个名字都不存在
+            # (api 里有:LOGS_COLLECTOR_ADDRESS×1、LOKI_URL×4)。
+            # client-proxy 只做边缘路由,不读也不转发 sandbox 日志。
+
+          ports:
+            - { name: health, containerPort: 3001 }
+            - { name: proxy,  containerPort: 3002 }
+          resources:
+            # 同上:按实测定,不是从生产的 MHz 值换算的
+            requests: { cpu: 100m, memory: 1Gi }
+            limits:   { memory: 4Gi }
+          readinessProbe:
+            httpGet: { path: /, port: 3001 }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: client-proxy
+  namespace: e2b-experiment
+spec:
+  selector: { app.kubernetes.io/name: client-proxy }
+  ports:
+    - { name: health, port: 3001, targetPort: 3001 }
+    - { name: proxy,  port: 3002, targetPort: 3002 }

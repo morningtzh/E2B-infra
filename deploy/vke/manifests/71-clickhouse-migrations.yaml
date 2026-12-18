@@ -1,0 +1,595 @@
+# ClickHouse 迁移 SQL —— 由 70-clickhouse.yaml 的 Job 执行
+#
+# 来源:交接件 2026.30-HEAD.tar 的 packages/clickhouse/migrations/
+#   30 个文件,其中 29 个与 upstream origin/main 字节一致,
+#   1 个仅生产有(20261030000000_reduce_team_metrics_ttl.sql)
+#
+# 为什么不用官方 clickhouse-migrator 镜像:
+#   relay 仓库里【没有】这个镜像(用有凭据的机器核对过
+#   e2b/clickhouse-migrator:2026.30.hugepage 和 :main 都不存在)。
+#   所以这里把 Up 段抽出来,用 clickhouse-client 顺序执行。
+#
+# ⚠️ 这些语句【不是】幂等的 —— 实测 69 条语句里有 24 条没有 IF NOT EXISTS
+#   (CREATE TABLE metrics_gauge_local、CREATE MATERIALIZED VIEW、
+#    ALTER TABLE ... MATERIALIZE INDEX 等)。所以执行它们的 Job 必须自己
+#   记版本:70-clickhouse.yaml 里建了一张 schema_migrations 表,
+#   按文件名逐个判断"是否已执行过",已执行就跳过。
+#   不能靠语句自身幂等,重跑会直接报 TABLE_ALREADY_EXISTS。
+#
+# ⚠️ 此文件由脚本生成,不要手工改。重新生成:
+#   见 03-TODO.md 的 "ClickHouse 迁移" 小节
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: clickhouse-migrations
+  namespace: e2b-experiment
+data:
+  20250521131545_add_metrics_local.sql: |
+    CREATE TABLE metrics_gauge_local(
+        ResourceAttributes    Map(LowCardinality(String), String) CODEC (ZSTD(1)),
+        ResourceSchemaUrl     String CODEC (ZSTD(1)),
+        ScopeName             String CODEC (ZSTD(1)),
+        ScopeVersion          String CODEC (ZSTD(1)),
+        ScopeAttributes       Map(LowCardinality(String), String) CODEC (ZSTD(1)),
+        ScopeDroppedAttrCount UInt32 CODEC (ZSTD(1)),
+        ScopeSchemaUrl        String CODEC (ZSTD(1)),
+        ServiceName           LowCardinality(String) CODEC (ZSTD(1)),
+        MetricName            LowCardinality(String) CODEC (ZSTD(1)),
+        MetricDescription     String CODEC (ZSTD(1)),
+        MetricUnit            String CODEC (ZSTD(1)),
+        Attributes            Map(LowCardinality(String), String) CODEC (ZSTD(1)),
+        StartTimeUnix         DateTime64(9) CODEC (Delta, ZSTD(1)),
+        TimeUnix              DateTime64(9) CODEC (Delta, ZSTD(1)),
+        Value                 Float64 CODEC (ZSTD(1)),
+        Flags                 UInt32 CODEC (ZSTD(1)),
+        Exemplars             Nested(
+            FilteredAttributes Map(LowCardinality(String), String),
+            TimeUnix              DateTime64(9),
+            Value                 Float64,
+            SpanId                String,
+            TraceId String) CODEC (ZSTD(1)
+        ),
+        INDEX                 idx_res_attr_key mapKeys(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+        INDEX                 idx_res_attr_value mapValues(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+        INDEX                 idx_scope_attr_key mapKeys(ScopeAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+        INDEX                 idx_scope_attr_value mapValues(ScopeAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+        INDEX                 idx_attr_key mapKeys(Attributes) TYPE bloom_filter(0.01) GRANULARITY 1,
+        INDEX                 idx_attr_value mapValues(Attributes) TYPE bloom_filter(0.01) GRANULARITY 1
+    ) ENGINE = MergeTree
+        PARTITION BY toDate(TimeUnix)
+        ORDER BY (ServiceName, MetricName, Attributes, toUnixTimestamp64Nano(TimeUnix))
+        TTL toDateTime(TimeUnix) + INTERVAL 7 DAY
+        SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
+
+  20250521131546_add_metrics.sql: |
+    CREATE TABLE metrics_gauge as metrics_gauge_local
+        ENGINE = Distributed('cluster', currentDatabase(), 'metrics_gauge_local', xxHash64(Attributes));
+
+  20250717135224_sandbox_metrics.sql: |
+    -- Create target table
+    CREATE TABLE sandbox_metrics_gauge_local (
+       timestamp     DateTime64(9) CODEC (ZSTD(1)),
+       sandbox_id    String        CODEC (ZSTD(1)),
+       team_id       String        CODEC (ZSTD(1)),
+       metric_name   LowCardinality(String) CODEC (ZSTD(1)),
+       value         Float64       CODEC (ZSTD(1))
+    ) ENGINE = MergeTree()
+    PARTITION BY toDate(timestamp)
+    ORDER BY (sandbox_id, metric_name, toUnixTimestamp64Nano(timestamp))
+    TTL toDateTime(timestamp) + INTERVAL 7 DAY;
+
+    -- Create routing table that routes sandbox metrics
+    CREATE TABLE sandbox_metrics_gauge AS sandbox_metrics_gauge_local
+        ENGINE = Distributed('cluster', currentDatabase(), 'sandbox_metrics_gauge_local', xxHash64(sandbox_id));
+
+    -- Create materialized view that routes sandbox metrics
+    CREATE MATERIALIZED VIEW sandbox_metrics_gauge_mv
+    TO sandbox_metrics_gauge AS SELECT
+        toDateTime64(TimeUnix, 9) AS timestamp,
+        Attributes['sandbox_id'] AS sandbox_id,
+        Attributes['team_id'] AS team_id,
+        MetricName AS metric_name,
+        Value AS value
+    FROM metrics_gauge
+    WHERE Attributes['sandbox_id'] IS NOT NULL;
+
+    -- Insert existing sandbox metrics into the local table
+    INSERT INTO sandbox_metrics_gauge SELECT
+      TimeUnix AS timestamp,
+      Attributes['sandbox_id'] AS sandbox_id,
+      Attributes['team_id'] AS team_id,
+      MetricName AS metric_name,
+      Value AS value
+    FROM metrics_gauge_local WHERE Attributes['sandbox_id'] IS NOT NULL;
+
+  20250721084412_routing.sql: |
+    -- 1. Drop old sharding table
+    DROP TABLE IF EXISTS metrics_gauge;
+
+    -- 2. Create a dummy routing table with Null engine
+    CREATE TABLE metrics_gauge (
+       ResourceAttributes    Map(LowCardinality(String), String) CODEC (ZSTD(1)),
+       ResourceSchemaUrl     String CODEC (ZSTD(1)),
+       ScopeName             String CODEC (ZSTD(1)),
+       ScopeVersion          String CODEC (ZSTD(1)),
+       ScopeAttributes       Map(LowCardinality(String), String) CODEC (ZSTD(1)),
+       ScopeDroppedAttrCount UInt32 CODEC (ZSTD(1)),
+       ScopeSchemaUrl        String CODEC (ZSTD(1)),
+       ServiceName           LowCardinality(String) CODEC (ZSTD(1)),
+       MetricName            LowCardinality(String) CODEC (ZSTD(1)),
+       MetricDescription     String CODEC (ZSTD(1)),
+       MetricUnit            String CODEC (ZSTD(1)),
+       Attributes            Map(LowCardinality(String), String) CODEC (ZSTD(1)),
+       StartTimeUnix         DateTime64(9) CODEC (Delta, ZSTD(1)),
+       TimeUnix              DateTime64(9) CODEC (Delta, ZSTD(1)),
+       Value                 Float64 CODEC (ZSTD(1)),
+       Flags                 UInt32 CODEC (ZSTD(1)),
+       Exemplars             Nested(
+            FilteredAttributes    Map(LowCardinality(String), String),
+            TimeUnix              DateTime64(9),
+            Value                 Float64,
+            SpanId                String,
+            TraceId               String
+       ) CODEC (ZSTD(1))
+    ) ENGINE = Null;
+
+    -- 3. Drop the old source table
+    DROP TABLE IF EXISTS metrics_gauge_local;
+
+  20250725223340_add_sandbox_events_local.sql: |
+    CREATE TABLE sandbox_events_local (
+        timestamp DateTime64(9) CODEC (Delta, ZSTD(1)),
+        sandbox_id String CODEC (ZSTD(1)),
+        sandbox_execution_id String CODEC (ZSTD(1)),
+        sandbox_template_id String CODEC (ZSTD(1)),
+        sandbox_build_id String CODEC (ZSTD(1)),
+        sandbox_team_id UUID CODEC (ZSTD(1)),
+        event_category LowCardinality(String) CODEC (ZSTD(1)),
+        event_label LowCardinality(String) CODEC (ZSTD(1)),
+        event_data Nullable(String) CODEC (ZSTD(1))
+    ) ENGINE = MergeTree 
+        PARTITION BY toDate(timestamp)
+        ORDER BY (sandbox_id, timestamp)
+        TTL toDateTime(timestamp) + INTERVAL 7 DAY;
+
+  20250725223341_add_sandbox_events.sql: |
+    CREATE TABLE sandbox_events as sandbox_events_local
+        ENGINE = Distributed('cluster', currentDatabase(), 'sandbox_events_local', xxHash64(sandbox_id));
+
+  20250801113224_team_metrics.sql: |
+    -- Create target table
+    CREATE TABLE team_metrics_gauge_local (
+       timestamp     DateTime64(9) CODEC (ZSTD(1)),
+       team_id       String        CODEC (ZSTD(1)),
+       metric_name   LowCardinality(String) CODEC (ZSTD(1)),
+       value         Float64       CODEC (ZSTD(1))
+    ) ENGINE = MergeTree()
+    PARTITION BY toDate(timestamp)
+    ORDER BY (team_id, metric_name, toUnixTimestamp64Nano(timestamp))
+    TTL toDateTime(timestamp) + INTERVAL 30 DAY;
+
+    -- Create routing table that routes sandbox metrics
+    CREATE TABLE team_metrics_gauge AS team_metrics_gauge_local
+        ENGINE = Distributed('cluster', currentDatabase(), 'team_metrics_gauge_local', xxHash64(team_id));
+
+    -- Create materialized view that routes sandbox metrics
+    CREATE MATERIALIZED VIEW team_metrics_gauge_mv
+    TO team_metrics_gauge AS SELECT
+        toDateTime64(TimeUnix, 9) AS timestamp,
+        Attributes['team_id'] AS team_id,
+        MetricName AS metric_name,
+        Value AS value
+    FROM metrics_gauge
+    WHERE MetricName LIKE 'e2b.team.%';
+
+  20250801113225_sandbox_filter.sql: |
+    -- https://clickhouse.com/docs/sql-reference/statements/alter/view
+    ALTER TABLE sandbox_metrics_gauge_mv MODIFY QUERY
+    SELECT
+        toDateTime64(TimeUnix, 9) AS timestamp,
+        Attributes['sandbox_id'] AS sandbox_id,
+        Attributes['team_id'] AS team_id,
+        MetricName AS metric_name,
+        Value AS value
+    FROM metrics_gauge
+    WHERE MetricName LIKE 'e2b.sandbox.%';
+
+  20250801113226_team_counters.sql: |
+    CREATE TABLE IF NOT EXISTS "metrics_sum" (
+        ResourceAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
+        ResourceSchemaUrl String CODEC(ZSTD(1)),
+        ScopeName String CODEC(ZSTD(1)),
+        ScopeVersion String CODEC(ZSTD(1)),
+        ScopeAttributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
+        ScopeDroppedAttrCount UInt32 CODEC(ZSTD(1)),
+        ScopeSchemaUrl String CODEC(ZSTD(1)),
+        ServiceName LowCardinality(String) CODEC(ZSTD(1)),
+        MetricName String CODEC(ZSTD(1)),
+        MetricDescription String CODEC(ZSTD(1)),
+        MetricUnit String CODEC(ZSTD(1)),
+        Attributes Map(LowCardinality(String), String) CODEC(ZSTD(1)),
+        StartTimeUnix DateTime64(9) CODEC(Delta, ZSTD(1)),
+        TimeUnix DateTime64(9) CODEC(Delta, ZSTD(1)),
+        Value Float64 CODEC(ZSTD(1)),
+        Flags UInt32  CODEC(ZSTD(1)),
+        Exemplars Nested (
+            FilteredAttributes Map(LowCardinality(String), String),
+            TimeUnix DateTime64(9),
+            Value Float64,
+            SpanId String,
+            TraceId String
+        ) CODEC(ZSTD(1)),
+        AggregationTemporality Int32 CODEC(ZSTD(1)),
+        IsMonotonic Boolean CODEC(Delta, ZSTD(1))
+    ) ENGINE = Null;
+
+
+    CREATE TABLE team_metrics_sum_local (
+      timestamp     DateTime64(9) CODEC (ZSTD(1)),
+      team_id       String        CODEC (ZSTD(1)),
+      metric_name   LowCardinality(String) CODEC (ZSTD(1)),
+      value         Float64       CODEC (ZSTD(1))
+    ) ENGINE = MergeTree()
+    PARTITION BY toDate(timestamp)
+    ORDER BY (team_id, metric_name, toUnixTimestamp64Nano(timestamp))
+    TTL toDateTime(timestamp) + INTERVAL 30 DAY;
+
+    CREATE TABLE team_metrics_sum AS team_metrics_sum_local
+        ENGINE = Distributed('cluster', currentDatabase(), 'team_metrics_sum_local', xxHash64(team_id));
+
+
+    CREATE MATERIALIZED VIEW team_metrics_sum_mv
+    TO team_metrics_sum AS SELECT
+     toDateTime64(TimeUnix, 9) AS timestamp,
+     Attributes['team_id'] AS team_id,
+     MetricName AS metric_name,
+     Value AS value
+    FROM metrics_sum
+    WHERE MetricName LIKE 'e2b.team.%';
+
+  20250822155059_extend_team_metrics_ttl.sql: |
+    -- Extend TTL for team metrics gauge table from 30 days to 90 days
+    ALTER TABLE team_metrics_gauge_local MODIFY TTL toDateTime(timestamp) + INTERVAL 90 DAY;
+
+    -- Extend TTL for team metrics sum table from 30 days to 90 days
+    ALTER TABLE team_metrics_sum_local MODIFY TTL toDateTime(timestamp) + INTERVAL 90 DAY;
+
+  20250825213612_product_usage_local.sql: |
+    CREATE TABLE product_usage_local (
+        timestamp DateTime64(9) CODEC (Delta, ZSTD(1)),
+        team_id UUID CODEC (ZSTD(1)),
+        category LowCardinality(String) CODEC (ZSTD(1)),
+        action LowCardinality(String) CODEC (ZSTD(1)),
+        label String CODEC (ZSTD(1))
+    ) ENGINE = MergeTree 
+        PARTITION BY toDate(timestamp)
+        ORDER BY (timestamp, team_id, category, action)
+
+  20250825213613_product_usage.sql: |
+    CREATE TABLE product_usage as product_usage_local
+        ENGINE = Distributed('cluster', currentDatabase(), 'product_usage_local', xxHash64(team_id));
+
+  20251017213615_sandbox_events.sql: |
+    -- Update global events table
+    ALTER TABLE sandbox_events_local
+        ADD COLUMN type LowCardinality(String) CODEC (ZSTD(1)) AFTER event_label,
+        ADD COLUMN version String DEFAULT 'v1' CODEC (ZSTD(1)) AFTER type;
+
+    -- Update local events table
+    ALTER TABLE sandbox_events
+        ADD COLUMN type LowCardinality(String) CODEC (ZSTD(1)) AFTER event_label,
+        ADD COLUMN version String DEFAULT 'v1' CODEC (ZSTD(1)) AFTER type;
+
+  20251017213616_sandbox_events_id.sql: |
+    -- ID field with default UUID for local
+    ALTER TABLE sandbox_events_local
+        ADD COLUMN id UUID DEFAULT generateUUIDv4();
+
+    -- ID field with default UUID for global
+    ALTER TABLE sandbox_events
+        ADD COLUMN id UUID DEFAULT generateUUIDv4();
+
+  20251017213617_remove_product_usage.sql: |
+    -- Drop product usage global
+    DROP TABLE IF EXISTS product_usage;
+
+    -- Drop product usage local
+    DROP TABLE IF EXISTS product_usage_local;
+
+  20251017213618_migrate_sandbox_events.sql: |
+    -- Migrate sandbox created events
+    ALTER TABLE sandbox_events_local
+    UPDATE
+        version = 'v2',
+        type    = 'sandbox.lifecycle.created'
+    WHERE event_category = 'lifecycle' AND event_label = 'create' AND version = 'v1';
+
+    -- Migrate sandbox killed events
+    ALTER TABLE sandbox_events_local
+    UPDATE
+        version = 'v2',
+        type    = 'sandbox.lifecycle.killed'
+    WHERE event_category = 'lifecycle' AND event_label = 'kill' AND version = 'v1';
+
+    -- Migrate sandbox paused events
+    ALTER TABLE sandbox_events_local
+    UPDATE
+        version = 'v2',
+        type    = 'sandbox.lifecycle.paused'
+    WHERE event_category = 'lifecycle' AND event_label = 'pause' AND version = 'v1';
+
+    -- Migrate sandbox resumed events
+    ALTER TABLE sandbox_events_local
+    UPDATE
+        version = 'v2',
+        type    = 'sandbox.lifecycle.resumed'
+    WHERE event_category = 'lifecycle' AND event_label = 'resume' AND version = 'v1';
+
+    -- Migrate sandbox updated events
+    ALTER TABLE sandbox_events_local
+    UPDATE
+        version = 'v2',
+        type    = 'sandbox.lifecycle.updated'
+    WHERE event_category = 'lifecycle' AND event_label = 'update' AND version = 'v1';
+
+  20260209152327_add_sandbox_host_stats.sql: |
+    CREATE TABLE sandbox_host_stats_local (
+        timestamp DateTime64(9) CODEC (Delta, ZSTD(1)),
+        sandbox_id String CODEC (ZSTD(1)),
+        sandbox_execution_id String CODEC (ZSTD(1)),
+        sandbox_template_id String CODEC (ZSTD(1)),
+        sandbox_build_id String CODEC (ZSTD(1)),
+        sandbox_team_id UUID CODEC (ZSTD(1)),
+        sandbox_vcpu_count Int64 CODEC (ZSTD(1)),
+        sandbox_memory_mb Int64 CODEC (ZSTD(1)),
+        firecracker_cpu_user_time Float64 CODEC (ZSTD(1)),
+        firecracker_cpu_system_time Float64 CODEC (ZSTD(1)),
+        firecracker_memory_rss UInt64 CODEC (ZSTD(1)),
+        firecracker_memory_vms UInt64 CODEC (ZSTD(1))
+    ) ENGINE = MergeTree()
+    PARTITION BY toDate(timestamp)
+    ORDER BY (sandbox_id, timestamp)
+    TTL toDateTime(timestamp) + INTERVAL 7 DAY;
+    CREATE TABLE sandbox_host_stats AS sandbox_host_stats_local
+        ENGINE = Distributed('cluster', currentDatabase(), 'sandbox_host_stats_local', xxHash64(sandbox_id));
+
+  20260213152118_add_cgroup_columns_to_host_stats.sql: |
+    ALTER TABLE sandbox_host_stats_local
+    	ADD COLUMN IF NOT EXISTS cgroup_cpu_usage_usec UInt64 DEFAULT 0 CODEC (ZSTD(1)),
+    	ADD COLUMN IF NOT EXISTS cgroup_cpu_user_usec UInt64 DEFAULT 0 CODEC (ZSTD(1)),
+    	ADD COLUMN IF NOT EXISTS cgroup_cpu_system_usec UInt64 DEFAULT 0 CODEC (ZSTD(1)),
+    	ADD COLUMN IF NOT EXISTS cgroup_memory_usage_bytes UInt64 DEFAULT 0 CODEC (ZSTD(1)),
+    	ADD COLUMN IF NOT EXISTS cgroup_memory_peak_bytes UInt64 DEFAULT 0 CODEC (ZSTD(1));
+    ALTER TABLE sandbox_host_stats
+    	ADD COLUMN IF NOT EXISTS cgroup_cpu_usage_usec UInt64 DEFAULT 0 CODEC (ZSTD(1)),
+    	ADD COLUMN IF NOT EXISTS cgroup_cpu_user_usec UInt64 DEFAULT 0 CODEC (ZSTD(1)),
+    	ADD COLUMN IF NOT EXISTS cgroup_cpu_system_usec UInt64 DEFAULT 0 CODEC (ZSTD(1)),
+    	ADD COLUMN IF NOT EXISTS cgroup_memory_usage_bytes UInt64 DEFAULT 0 CODEC (ZSTD(1)),
+    	ADD COLUMN IF NOT EXISTS cgroup_memory_peak_bytes UInt64 DEFAULT 0 CODEC (ZSTD(1));
+
+  20260223120000_add_sandbox_type_to_host_stats.sql: |
+    ALTER TABLE sandbox_host_stats_local
+        ADD COLUMN IF NOT EXISTS sandbox_type LowCardinality(String) DEFAULT 'sandbox' CODEC (ZSTD(1));
+    ALTER TABLE sandbox_host_stats
+        ADD COLUMN IF NOT EXISTS sandbox_type LowCardinality(String) DEFAULT 'sandbox' CODEC (ZSTD(1));
+
+  20260223120001_add_build_columns_to_metrics_gauge.sql: |
+    ALTER TABLE sandbox_metrics_gauge_local
+        ADD COLUMN IF NOT EXISTS build_id String DEFAULT '' CODEC (ZSTD(1)),
+        ADD COLUMN IF NOT EXISTS sandbox_type LowCardinality(String) DEFAULT 'sandbox' CODEC (ZSTD(1));
+    ALTER TABLE sandbox_metrics_gauge
+        ADD COLUMN IF NOT EXISTS build_id String DEFAULT '' CODEC (ZSTD(1)),
+        ADD COLUMN IF NOT EXISTS sandbox_type LowCardinality(String) DEFAULT 'sandbox' CODEC (ZSTD(1));
+    ALTER TABLE sandbox_metrics_gauge_mv MODIFY QUERY
+    SELECT
+        toDateTime64(TimeUnix, 9) AS timestamp,
+        Attributes['sandbox_id'] AS sandbox_id,
+        Attributes['team_id'] AS team_id,
+        Attributes['build_id'] AS build_id,
+        Attributes['sandbox_type'] AS sandbox_type,
+        MetricName AS metric_name,
+        Value AS value
+    FROM metrics_gauge
+    WHERE MetricName LIKE 'e2b.sandbox.%';
+
+  20260328132903_add_delta_columns_to_host_stats.sql: |
+    ALTER TABLE sandbox_host_stats_local
+    	ADD COLUMN IF NOT EXISTS delta_cgroup_cpu_usage_usec UInt64 DEFAULT 0 CODEC (ZSTD(1)),
+    	ADD COLUMN IF NOT EXISTS delta_cgroup_cpu_user_usec UInt64 DEFAULT 0 CODEC (ZSTD(1)),
+    	ADD COLUMN IF NOT EXISTS delta_cgroup_cpu_system_usec UInt64 DEFAULT 0 CODEC (ZSTD(1)),
+    	ADD COLUMN IF NOT EXISTS interval_us UInt64 DEFAULT 0 CODEC (ZSTD(1));
+    ALTER TABLE sandbox_host_stats
+    	ADD COLUMN IF NOT EXISTS delta_cgroup_cpu_usage_usec UInt64 DEFAULT 0 CODEC (ZSTD(1)),
+    	ADD COLUMN IF NOT EXISTS delta_cgroup_cpu_user_usec UInt64 DEFAULT 0 CODEC (ZSTD(1)),
+    	ADD COLUMN IF NOT EXISTS delta_cgroup_cpu_system_usec UInt64 DEFAULT 0 CODEC (ZSTD(1)),
+    	ADD COLUMN IF NOT EXISTS interval_us UInt64 DEFAULT 0 CODEC (ZSTD(1));
+
+  20260401061835_add_sandbox_events_team_id_index.sql: |
+    ALTER TABLE sandbox_events_local
+        ADD INDEX IF NOT EXISTS idx_team_id sandbox_team_id TYPE bloom_filter(0.01) GRANULARITY 1;
+
+    ALTER TABLE sandbox_events_local
+        MATERIALIZE INDEX idx_team_id;
+
+  20260413080000_add_sandbox_events_team_projection.sql: |
+    -- TEMPORARY: Add a projection ordered by (sandbox_team_id, timestamp)
+    -- so that queries filtering by sandbox_team_id can skip the full table scan.
+    -- The base ORDER BY is (sandbox_id, timestamp) which doesn't help when only
+    -- sandbox_team_id is provided.
+    -- This projection should be removed once we migrate the table's ORDER BY to
+    -- (sandbox_team_id, timestamp, sandbox_id) via a CREATE + RENAME swap.
+    -- Also drops the now-redundant bloom_filter index on sandbox_team_id since
+    -- the projection's primary index covers that filtering.
+    ALTER TABLE sandbox_events_local
+        ADD PROJECTION IF NOT EXISTS proj_team_id (
+            SELECT * ORDER BY sandbox_team_id, timestamp
+        );
+
+    ALTER TABLE sandbox_events_local
+        MATERIALIZE PROJECTION proj_team_id;
+
+    ALTER TABLE sandbox_events_local
+        DROP INDEX IF EXISTS idx_team_id;
+
+  20260417120000_ttl_only_drop_parts.sql: |
+    -- Enable ttl_only_drop_parts on all local MergeTree tables.
+    -- Since all tables use PARTITION BY toDate(timestamp), TTL boundaries align
+    -- with part boundaries. This avoids expensive part rewrites during TTL
+    -- cleanup -- ClickHouse will drop entire parts instead.
+    ALTER TABLE sandbox_metrics_gauge_local MODIFY SETTING ttl_only_drop_parts = 1;
+    ALTER TABLE team_metrics_gauge_local MODIFY SETTING ttl_only_drop_parts = 1;
+    ALTER TABLE team_metrics_sum_local MODIFY SETTING ttl_only_drop_parts = 1;
+    ALTER TABLE sandbox_events_local MODIFY SETTING ttl_only_drop_parts = 1;
+    ALTER TABLE sandbox_host_stats_local MODIFY SETTING ttl_only_drop_parts = 1;
+
+  20260512185000_add_webhook_deliveries.sql: |
+    CREATE TABLE webhook_deliveries_local (
+        id UUID CODEC (ZSTD(1)),
+        timestamp DateTime64(9) CODEC (Delta, ZSTD(1)),
+        team_id UUID CODEC (ZSTD(1)),
+        webhook_id UUID CODEC (ZSTD(1)),
+        event_id UUID CODEC (ZSTD(1)),
+        sandbox_id String CODEC (ZSTD(1)),
+        event_type LowCardinality(String) CODEC (ZSTD(1)),
+        delivery_status LowCardinality(String) CODEC (ZSTD(1)),
+        duration_ms UInt32 CODEC (ZSTD(1)),
+        request_body String CODEC (ZSTD(1)),
+        request_headers String CODEC (ZSTD(1)),
+        request_url String CODEC (ZSTD(1)),
+        response_body Nullable(String) CODEC (ZSTD(1)),
+        response_headers Nullable(String) CODEC (ZSTD(1)),
+        response_http_status_code Nullable(UInt16) CODEC (ZSTD(1)),
+        error_class LowCardinality(String) CODEC (ZSTD(1)),
+        error_message Nullable(String) CODEC (ZSTD(1))
+    ) ENGINE = MergeTree
+        PARTITION BY toDate(timestamp)
+        ORDER BY (team_id, webhook_id, timestamp, id)
+        TTL toDateTime(timestamp) + INTERVAL 7 DAY
+        SETTINGS ttl_only_drop_parts = 1;
+    CREATE TABLE webhook_deliveries AS webhook_deliveries_local
+        ENGINE = Distributed('cluster', currentDatabase(), 'webhook_deliveries_local', xxHash64(team_id));
+
+  20260702120000_add_sandbox_events_ttl_days.sql: |
+    -- Retention of the event in days
+    ALTER TABLE sandbox_events_local
+        ADD COLUMN IF NOT EXISTS events_ttl_days Int64 DEFAULT 7 CODEC (ZSTD(1));
+
+    ALTER TABLE sandbox_events
+        ADD COLUMN IF NOT EXISTS events_ttl_days Int64 DEFAULT 7;
+
+    -- Switch the fixed 7-day table TTL to a per-row TTL driven by the team's retention
+    ALTER TABLE sandbox_events_local
+        MODIFY TTL toDateTime(timestamp) + toIntervalDay(events_ttl_days);
+
+    -- Rows in this table now carry per-team TTLs, so a single daily part mixes
+    -- expiry times. ttl_only_drop_parts=1 (set globally in 20260417120000) would
+    -- keep the whole part alive until its max TTL passes. Turn it off for this
+    -- table only so TTL merges evict expired rows exactly, at the cost of part
+    -- rewrites instead of whole-part drops.
+    ALTER TABLE sandbox_events_local
+        MODIFY SETTING ttl_only_drop_parts = 0;
+
+  20260702181515_add_sandbox_logs.sql: |
+    CREATE TABLE sandbox_logs_local (
+        timestamp DateTime64(9) CODEC (Delta, ZSTD(1)),
+        ingested_at DateTime64(9) DEFAULT now64(9) CODEC (Delta, ZSTD(1)),
+        team_id UUID CODEC (ZSTD(1)),
+        sandbox_id String CODEC (ZSTD(1)),
+        template_id String CODEC (ZSTD(1)),
+        build_id String CODEC (ZSTD(1)),
+        service LowCardinality(String) CODEC (ZSTD(1)),
+        category LowCardinality(String) CODEC (ZSTD(1)),
+        level LowCardinality(String) CODEC (ZSTD(1)),
+        message String CODEC (ZSTD(1)),
+        raw String CODEC (ZSTD(1)),
+        fields String CODEC (ZSTD(1)),
+        INDEX idx_build_id build_id TYPE bloom_filter GRANULARITY 4,
+        -- ngram bloom filter so the `position(message, ?) > 0` substring search used
+        -- by the reader can be index-accelerated. tokenbf_v1 only supports whole-token
+        -- (hasToken) lookups and would not help a substring predicate.
+        INDEX idx_message_ngram message TYPE ngrambf_v1(4, 8192, 3, 0) GRANULARITY 4
+    ) ENGINE = MergeTree
+        PARTITION BY toDate(ingested_at)
+        ORDER BY (team_id, sandbox_id, timestamp)
+        TTL toDateTime(ingested_at) + INTERVAL 7 DAY
+        SETTINGS ttl_only_drop_parts = 1;
+    CREATE TABLE sandbox_logs AS sandbox_logs_local
+        ENGINE = Distributed('cluster', currentDatabase(), 'sandbox_logs_local', xxHash64(team_id));
+
+  20260818120000_add_sandbox_egress.sql: |
+    CREATE TABLE sandbox_egress_local (
+        -- Written by the node, so both are subject to its clock. The partition and
+        -- the TTL key on ingested_at instead, which the server assigns: a node with
+        -- a skewed clock would otherwise write a partition that never expires.
+        first_seen DateTime64(9) CODEC (Delta, ZSTD(1)),
+        last_seen DateTime64(9) CODEC (Delta, ZSTD(1)),
+        ingested_at DateTime64(9) DEFAULT now64(9) CODEC (Delta, ZSTD(1)),
+        team_id UUID CODEC (ZSTD(1)),
+        sandbox_id String CODEC (ZSTD(1)),
+        sandbox_execution_id String CODEC (ZSTD(1)),
+        sandbox_template_id String CODEC (ZSTD(1)),
+        sandbox_build_id String CODEC (ZSTD(1)),
+        sandbox_type LowCardinality(String) CODEC (ZSTD(1)),
+        protocol LowCardinality(String) CODEC (ZSTD(1)),
+        -- String rather than IPv6 on purpose: the IPv6 type stores a v4 address as
+        -- ::ffff:a.b.c.d, for which isIPAddressInRange answers false against a v4
+        -- CIDR. On a String it answers directly.
+        destination_ip String CODEC (ZSTD(1)),
+        destination_port UInt16 CODEC (ZSTD(1)),
+        -- NULL when the connection exposed no server name: every non-TLS/HTTP port,
+        -- a TLS handshake without SNI, and an HTTP request without a Host header.
+        -- An empty string cannot stand in for that absence. An HTTP request to an
+        -- IP literal does carry a Host header, and records the address here.
+        server_name Nullable(String) CODEC (ZSTD(1)),
+        decision LowCardinality(String) CODEC (ZSTD(1)),
+        match_type LowCardinality(String) CODEC (ZSTD(1)),
+        -- Connections the firewall reached this verdict for, between first_seen and
+        -- last_seen. Rows are pre-aggregated per flush interval, so a full history
+        -- needs sum(connections) over the range.
+        --
+        -- A row records a verdict, not a completed connection: it is written when
+        -- the firewall admits or refuses the connection, before the upstream dial,
+        -- which can still fail.
+        connections UInt64 CODEC (ZSTD(1)),
+        -- The sorting key leads with the team, so a lookup that starts from a
+        -- destination rather than a team would otherwise scan.
+        INDEX idx_destination_ip destination_ip TYPE bloom_filter GRANULARITY 4,
+        INDEX idx_server_name server_name TYPE bloom_filter GRANULARITY 4,
+        -- Investigating one sandbox without knowing its team cannot use the sorting
+        -- key either.
+        INDEX idx_sandbox_id sandbox_id TYPE bloom_filter GRANULARITY 4
+    ) ENGINE = MergeTree
+        PARTITION BY toDate(ingested_at)
+        -- The destination precedes the timestamp because every intended read groups
+        -- by destination over a range of intervals: the repeated rows one endpoint
+        -- produces then sit together instead of scattering across the part. Time
+        -- ranges prune on the partition. server_name is left out because the sorting
+        -- key would need allow_nullable_key, which is off by default, and because it
+        -- tracks the address closely.
+        ORDER BY (team_id, sandbox_id, destination_ip, destination_port, last_seen)
+        -- The same window as the log tables, to start. These rows are aggregated
+        -- rather than per event, so a longer one is affordable once the read side
+        -- shows what it needs.
+        TTL toDateTime(ingested_at) + INTERVAL 7 DAY
+        SETTINGS ttl_only_drop_parts = 1;
+    -- Sharded on the sandbox rather than on the team, unlike the neighbouring
+    -- tables: the workload that produces the most rows here is one team's sandboxes
+    -- contacting many endpoints, and sharding on the team would land all of it on a
+    -- single shard.
+    CREATE TABLE sandbox_egress AS sandbox_egress_local
+        ENGINE = Distributed('cluster', currentDatabase(), 'sandbox_egress_local', xxHash64(sandbox_id));
+
+  20260929120000_extend_sandbox_egress_ttl.sql: |
+    ALTER TABLE sandbox_egress_local
+        MODIFY TTL toDateTime(ingested_at) + INTERVAL 30 DAY;
+
+    -- No Down: shortening retention can irreversibly delete existing data.
+
+  20261030000000_reduce_team_metrics_ttl.sql: |
+    -- Reduce TTL for team metrics gauge table from 90 days to 7 days
+    ALTER TABLE team_metrics_gauge_local MODIFY TTL toDateTime(timestamp) + INTERVAL 7 DAY;
+
+    -- Reduce TTL for team metrics sum table from 90 days to 7 days
+    ALTER TABLE team_metrics_sum_local MODIFY TTL toDateTime(timestamp) + INTERVAL 7 DAY;
+
