@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
@@ -70,8 +71,13 @@ func TestClean(t *testing.T) {
 		write(t, dir+"/"+name, "x")
 	}
 	write(t, dir+"/etc/fstab", "# root /\n/dev/vda / ext4 defaults 0 1\nUUID=s /srv ext4 ro 0 0")
+	stamp := time.Unix(1_600_000_000, 123456789)
+	require.NoError(t, os.Chtimes(dir, stamp, stamp))
 	require.NoError(t, clean(dir))
 	require.NoError(t, clean(dir))
+	st, err := os.Stat(dir)
+	require.NoError(t, err)
+	require.Equal(t, stamp, st.ModTime())
 	for _, name := range []string{"proc", "sys", "dev", "run"} {
 		entries, err := os.ReadDir(dir + "/" + name)
 		require.NoError(t, err)

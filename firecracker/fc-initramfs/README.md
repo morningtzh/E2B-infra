@@ -96,3 +96,22 @@ runs can leave an unreferenced verified layer in the test store.
 The lab chain is local to the node. Template-manager still uses its static
 input format. This tool does not register a build, take a freeze checkpoint,
 upload to object storage or verify a restored production template.
+
+### Bare-metal round trip
+
+On a disposable Linux amd64 node with KVM, a pmem-capable Firecracker,
+mkfs.ext4 and disk-backed TMPDIR, export absolute paths for `FC`, `KERNEL`,
+`BUSYBOX_BIN` (the pinned static build), `RUNTIME_INITRD` and `SEAL_INITRD`.
+From `packages/orchestrator`, run
+
+```sh
+go test -p 1 -parallel 1 -count=1 -timeout 12m -tags seal_kvm -v -run '^TestSealKVMRoundtrip$' ./cmd/e2b-seal-lab
+```
+
+The test formats a small host-generated ext4 fixture, seals it in a VM, then
+boots the resulting layer and fresh disk with the runtime initramfs. Two more
+seal/boot cycles exercise one and two parent layers. The guest checks DAX,
+removals, directory renames, hard-link splitting on copy-up, symlinks,
+root mtime and permissions. The host never mounts guest-generated disks.
+This test requires real KVM and runs only with the build tag. It covers
+offline disks, leaving orchestrator snapshot and reboot validation separate.

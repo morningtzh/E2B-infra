@@ -1,0 +1,50 @@
+#!/bin/busybox sh
+# PID 1 of the tiny trusted fixture. A failed check exits without the
+# completion line and panic=1 resets the guest.
+set -ex
+bb=/bin/busybox
+count=$($bb awk '$3 == "erofs" && $4 ~ /(^|,)ro(,|$)/ && $4 ~ /(^|,)dax=always(,|$)/ {n++} END {print n+0}' /proc/mounts)
+$bb grep -q ' / overlay ' /proc/mounts
+$bb grep -q ' /run/e2b-root/disk ext4 ' /proc/mounts
+test ! -e /.e2b
+test ! -e /lost+found
+test "$($bb cat /etc/fstab)" = '# kept'
+test "$($bb stat -c %a /usr/local/tool)" = 777
+test "$($bb cat /tmp/keep)" = keep
+case "$count" in
+1)
+	test "$($bb cat /remove)" = old
+	$bb rm /remove
+	$bb mv /tree /renamed
+	$bb mkdir /tree
+	echo replacement >/tree/new
+	echo first >/written
+	$bb ln /written /linked
+	$bb ln -s /written /alias
+	echo private >/.e2b
+	$bb touch -t 202001020304.05 /
+	;;
+2|3)
+	test ! -e /remove
+	test ! -e /tree/original
+	test "$($bb cat /tree/new)" = replacement
+	test "$($bb stat -c %Y /)" = 1577934245
+	if [ "$count" = 2 ]; then
+		test "$($bb cat /renamed/original)" = original
+		test "$($bb cat /alias)" = first
+		test "$($bb stat -c %i /written)" = "$($bb stat -c %i /linked)"
+		# index=off splits the lower hard link when one name is copied up.
+		echo second >/written
+		$bb rm /renamed/original
+		$bb touch -t 202001020304.05 /
+	else
+		test ! -e /renamed/original
+		test "$($bb cat /alias)" = second
+		test "$($bb cat /linked)" = first
+	fi
+	;;
+*) exit 1 ;;
+esac
+$bb sync
+echo "E2B_LAB_READY layers=$count"
+exec /bin/busybox reboot -f

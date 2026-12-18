@@ -158,6 +158,10 @@ func clean(dir string) error {
 		return err
 	}
 	defer root.Close()
+	var before unix.Stat_t
+	if err := unix.Stat(dir, &before); err != nil {
+		return err
+	}
 	for _, name := range []string{"proc", "sys", "dev", "run"} {
 		info, err := root.Lstat(name)
 		if errors.Is(err, fs.ErrNotExist) {
@@ -186,6 +190,11 @@ func clean(dir string) error {
 		if err := root.RemoveAll(name); err != nil {
 			return err
 		}
+	}
+	// Removing build-only entries changes the timestamp copied into both
+	// the sealed root and the next writable upper. Keep the source mtime.
+	if err := unix.UtimesNanoAt(unix.AT_FDCWD, dir, []unix.Timespec{before.Atim, before.Mtim}, 0); err != nil {
+		return err
 	}
 	const path = "etc/fstab"
 	info, err := root.Stat(path)
