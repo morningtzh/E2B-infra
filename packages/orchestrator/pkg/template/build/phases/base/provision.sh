@@ -83,8 +83,8 @@ echo 'z /dev/fuse 0666 root root -' > /etc/tmpfiles.d/fuse.conf
 
 # Shrink the root disk's readahead window from the kernel default of 128 KiB to
 # 16 KiB. Sandbox workloads read the root disk mostly at random, so the extra
-# pages land in the guest page cache unused; 16 KiB keeps sequential reads at
-# full speed. Set at boot because a file takes the window when it is opened.
+# pages land in the guest page cache unused; bulk sequential reads can slow down.
+# Set at boot because a file takes the window when it is opened.
 # OpenRC has no tmpfiles pass; envd.openrc sets it there.
 echo 'w /sys/block/vda/queue/read_ahead_kb - - - - 16' > /etc/tmpfiles.d/e2b-readahead.conf
 
