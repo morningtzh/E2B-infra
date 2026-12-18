@@ -1,0 +1,47 @@
+# E2B 实验环境:namespace + api 的 RBAC
+#
+# api 的 k8s 服务发现是【主动 list pods】,不是 watch,所以至少需要 pods 的 list 权限。
+# 这里给了 get/list/watch(符合常见部署规范),实际只用到 list。
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: e2b-experiment
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: e2b-api
+  namespace: e2b-experiment
+---
+# 只在本 namespace 内读 pod —— 不需要 ClusterRole
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: e2b-api-pod-reader
+  namespace: e2b-experiment
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: e2b-api-pod-reader
+  namespace: e2b-experiment
+subjects:
+  - kind: ServiceAccount
+    name: e2b-api
+    namespace: e2b-experiment
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: e2b-api-pod-reader
+---
+# orchestrator 用独立 SA(目前不需要 k8s API 权限,留着便于以后加)
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: e2b-orchestrator
+  namespace: e2b-experiment

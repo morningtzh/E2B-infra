@@ -1,0 +1,432 @@
+# 宿主机准备脚本 + 上游原版脚本,由 orchestrator DaemonSet 的 initContainer
+# 通过 `nsenter -t 1` 在宿主机命名空间里执行。
+#
+# host-setup.sh      —— 我们自己的版本。内容以生产 Nomad 环境的 user-data 为准
+#                       (那份是跑过的),补上了上游有而生产缺的几条 sysctl。
+#                       比上游原版多:ARP 邻居表、VRT 网段 MASQUERADE、nbd max_part=0
+# preflight.sh       —— 上游原版(10 项检查,每条失败带 FIX: 提示)
+# (原 fetch-artifacts.sh 已移除 —— fc-* 制品改为烤进 orchestrator 镜像,
+#  由镜像内的 install-artifacts.sh 装到宿主机。生产用的 FC 是 E2B 定制
+#  release line v1.14-0.2.0,公共桶里没有,拉不到。)
+# orchestrator-launch.sh —— 上游原版(nsenter 起 orchestrator;SIGTERM 时先清
+#                       sandbox cgroup 再转发信号,因为 compose/k8s 的 pre_stop
+#                       不触发,orchestrator 自己只负责 drain)
+#
+# 注意:hugepages 不在这里配 —— kubelet 只在启动那一刻读一次 hugepages 容量,
+# 这些脚本跑在 kubelet 之后。hugepages 必须进节点镜像的内核 cmdline,或 sysctl + reboot。
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: e2b-host-setup
+  namespace: e2b-experiment
+data:
+  host-setup.sh: |
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    NBDS_MAX="${NBDS_MAX:-4096}"
+    NBD_MAX_PART="${NBD_MAX_PART:-0}"
+    # sandbox 的 veth/vpeer 网段,要和 SANDBOXES_VRT_NETWORK_CIDR 一致
+    VRT_CIDR="${VRT_CIDR:-10.12.0.0/16}"
+
+    log()  { echo "host-setup: $*"; }
+    die()  { echo "host-setup: $1" >&2; echo "FIX: $2" >&2; exit 1; }
+
+    # ---- 1. 内核模块 ----------------------------------------------------
+    printf 'nbd\ntun\nkvm\n' > /etc/modules-load.d/e2b.conf
+    echo "options nbd nbds_max=${NBDS_MAX} max_part=${NBD_MAX_PART}" \
+      > /etc/modprobe.d/e2b-nbd.conf
+
+    # nbd 已加载且 nbds_max 不够时,modprobe 不会改参数,需要先卸载。
+    # 有设备在用就卸不掉 —— 那种情况只能重启,所以这里只告警不强行。
+    have_nbds="$(cat /sys/module/nbd/parameters/nbds_max 2>/dev/null || echo 0)"
+    if [ "$have_nbds" -lt "$NBDS_MAX" ]; then
+      if ls /sys/block/nbd*/pid >/dev/null 2>&1; then
+        log "warning: nbds_max=$have_nbds < $NBDS_MAX 但有 nbd 设备在用,需重启生效"
+      else
+        modprobe -r nbd 2>/dev/null || true
+        modprobe nbd nbds_max="${NBDS_MAX}" max_part="${NBD_MAX_PART}" \
+          || die "modprobe nbd 失败" "检查 dmesg"
+      fi
+    else
+      modprobe nbd nbds_max="${NBDS_MAX}" max_part="${NBD_MAX_PART}" 2>/dev/null || true
+    fi
+    modprobe tun || die "modprobe tun 失败" "检查 dmesg"
+    modprobe kvm || true
+
+    [ -b /dev/nbd0 ] || die "/dev/nbd0 不存在" "检查 dmesg 里的 nbd 错误"
+    [ -c /dev/kvm ]  || die "/dev/kvm 不存在" "确认这是裸金属节点(普通 ECS 不支持嵌套虚拟化)"
+    [ -c /dev/net/tun ] || die "/dev/net/tun 不存在" "modprobe tun"
+
+    # ---- 2. udev:两条规则作用不同,都要 --------------------------------
+    # nowatch:关掉 inotify change 事件,避免 NBD 设备事件风暴
+    #   见 lore.kernel.org/lkml/20220422054224.19527-1-matthew.ruffell@canonical.com
+    # GROUP/MODE:设备权限
+    cat > /etc/udev/rules.d/97-nbd-device.rules <<'EOF'
+    ACTION=="add|change", KERNEL=="nbd*", OPTIONS:="nowatch"
+    KERNEL=="nbd*", GROUP="disk", MODE="0660"
+    EOF
+    if command -v udevadm >/dev/null 2>&1; then
+      udevadm control --reload-rules && udevadm trigger || true
+    fi
+
+    # ---- 3. sysctl ------------------------------------------------------
+    # ARP 邻居表:生产踩出来的,上游脚本里没有。
+    # 每个 sandbox 一对 veth,几百个就把默认表(约 1024)打满 → 随机网络不可达
+    cat > /etc/sysctl.d/99-e2b.conf <<'EOF'
+    net.ipv4.neigh.default.gc_thresh1=2048
+    net.ipv4.neigh.default.gc_thresh2=4096
+    net.ipv4.neigh.default.gc_thresh3=8192
+    net.ipv6.neigh.default.gc_thresh1=2048
+    net.ipv6.neigh.default.gc_thresh2=4096
+    net.ipv6.neigh.default.gc_thresh3=8192
+    vm.max_map_count=1048576
+    net.core.somaxconn=65535
+    net.core.netdev_max_backlog=65535
+    net.ipv4.tcp_max_syn_backlog=65535
+    net.ipv4.ip_forward=1
+    vm.dirty_background_ratio=20
+    vm.dirty_ratio=40
+    EOF
+    sysctl -q --system || die "sysctl --system 失败" "手工执行看报错"
+
+    # ---- 4. sandbox 出外网的 MASQUERADE --------------------------------
+    # 生产注释原文:"之前忘记搞这个,沙箱就无法通外网"
+    # orchestrator 代码只给每个 slot 的 host CIDR(10.11.x.x/32)加规则,
+    # 不覆盖 vrt 网段。这条是补代码没覆盖的洞。
+    DEFDEV="$(ip route | awk '/^default/{print $5; exit}')"
+    [ -n "$DEFDEV" ] || die "找不到默认路由网卡" "检查 ip route"
+    if ! iptables -w 5 -t nat -C POSTROUTING -s "$VRT_CIDR" -o "$DEFDEV" -j MASQUERADE 2>/dev/null; then
+      iptables -w 5 -t nat -A POSTROUTING -s "$VRT_CIDR" -o "$DEFDEV" -j MASQUERADE \
+        || die "添加 MASQUERADE 失败" "检查 iptables"
+      log "MASQUERADE 已添加 ($VRT_CIDR -> $DEFDEV)"
+    else
+      log "MASQUERADE 已存在"
+    fi
+
+    # MSS clamp:云网卡 MTU < 1500 时必须,否则 sandbox 内大文件下载会截断。
+    # 实测这个 VPC 的 eth0 是 1500,所以用不上;加了也无害(幂等,只在 PMTU 更小时生效)
+    if ! iptables -w 5 -t mangle -C FORWARD -p tcp --tcp-flags SYN,RST SYN \
+         -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; then
+      iptables -w 5 -t mangle -I FORWARD 1 -p tcp --tcp-flags SYN,RST SYN \
+        -j TCPMSS --clamp-mss-to-pmtu || true
+    fi
+
+    # ---- 5. 目录 --------------------------------------------------------
+    # /data1 是生产的本地 NVMe 挂载点。节点镜像/user-data 里要先格式化挂好,
+    # 这里只建子目录。
+    install -d -m 0755 \
+      /data1/orchestrator/build /data1/orchestrator/build-templates \
+      /data1/orchestrator/kernels /data1/orchestrator/sandbox \
+      /data1/orchestrator/template /data1/orchestrator/volumes \
+      /data1/tmp \
+      /fc-versions /fc-kernels /fc-busybox /fc-envd /fc-vm \
+      /var/lib/e2b/bin /var/run/netns
+
+    # ---- 6. 校验并汇报 --------------------------------------------------
+    hp_total="$(awk '/HugePages_Total/{print $2}' /proc/meminfo)"
+    hp_free="$(awk '/HugePages_Free/{print $2}' /proc/meminfo)"
+    if [ "${hp_total:-0}" -eq 0 ]; then
+      echo "host-setup: warning: HugePages_Total=0" >&2
+      echo "FIX: hugepages 必须在 kubelet 启动前预留(内核 cmdline 或 sysctl+reboot)," >&2
+      echo "     这个脚本跑在 kubelet 之后,改了也不会被上报成 capacity" >&2
+    fi
+
+    log "ok (nbds_max=$(cat /sys/module/nbd/parameters/nbds_max) hugepages=${hp_total}/${hp_free} defdev=${DEFDEV})"
+  preflight.sh: |
+    #!/usr/bin/env bash
+    # preflight: verify the host can run the E2B orchestrator. Runs in PID 1's
+    # namespaces (nsenter) from the compose service of the same name. Every
+    # variable below is overridable so the checks are unit-testable.
+    if [ -z "${PF_NO_MAIN:-}" ]; then set -euo pipefail; fi
+
+    PF_SYS="${PF_SYS:-/sys}"
+    PF_DEV="${PF_DEV:-/dev}"
+    PF_UNAME_R="${PF_UNAME_R:-$(uname -r)}"
+    PF_ARCH="${PF_ARCH:-$(uname -m)}"
+    PF_PAGE_SIZE="${PF_PAGE_SIZE:-$(getconf PAGESIZE 2>/dev/null || echo 0)}"
+    if [ -z "${PF_GLIBC:-}" ]; then
+      pf_ldd="$(ldd --version 2>/dev/null || true)"
+      PF_GLIBC="$(awk 'NR==1{print $NF}' <<<"$pf_ldd")"
+    fi
+    : "${PF_GLIBC:=0}"
+    PF_FREE_GIB="${PF_FREE_GIB:-$(df -BG --output=avail / 2>/dev/null | tail -n1 | tr -dc '0-9' || echo 0)}"
+    PF_MIN_FREE_GIB="${PF_MIN_FREE_GIB:-20}"
+    PF_MODPROBE="${PF_MODPROBE:-modprobe}"
+    PF_SKIP_DEVICES="${PF_SKIP_DEVICES:-}"
+    # Binaries the orchestrator execs on the host (rsync and e2fsprogs for template
+    # and sandbox rootfs work, iptables and ip for sandbox networking). Standard on
+    # Ubuntu 24.04 server; a host without one fails a template build minutes later
+    # with an opaque error, so it is checked here.
+    PF_TOOLS="${PF_TOOLS:-iptables rsync mkfs.ext4 tune2fs e2fsck ip}"
+
+    FAILURES=()
+    fail() { FAILURES+=("$1"); }
+
+    # version_ge A B: true when A >= B using sort -V
+    version_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1)" = "$2" ]; }
+
+    check_arch() {
+      case "$PF_ARCH" in
+        x86_64 | aarch64) ;;
+        *) fail "host architecture is $PF_ARCH. FIX: only x86_64 and aarch64 hosts are supported; the released orchestrator and envd have no $PF_ARCH build" ;;
+      esac
+    }
+    # The orchestrator's memory snapshots and its 2 MiB hugepages assume 4 KiB
+    # pages; an arm64 kernel built with 64 KiB pages (RHEL's choice) would reserve
+    # 512 MiB hugepages and mis-map every snapshot.
+    check_page_size() {
+      [ "$PF_PAGE_SIZE" = 4096 ] ||
+        fail "the kernel page size is $PF_PAGE_SIZE bytes, need 4096. FIX: boot a 4 KiB-page kernel (Ubuntu's default on x86_64 and aarch64); the orchestrator's snapshots and 2 MiB hugepages assume 4 KiB pages"
+    }
+    # arm64 restores sandboxes through userfaultfd write-protect, which arrived in 6.10.
+    check_kernel() {
+      local floor=6.8
+      case "$PF_ARCH" in aarch64) floor=6.10 ;; esac
+      version_ge "${PF_UNAME_R%%-*}" "$floor" ||
+        fail "kernel $PF_UNAME_R is older than $floor. FIX: apt-get install linux-generic-hwe-24.04 on the host and reboot"
+    }
+    check_kvm() {
+      [ -n "$PF_SKIP_DEVICES" ] || [ -c "$PF_DEV/kvm" ] ||
+        fail "$PF_DEV/kvm is missing. FIX: $(kvm_fix)"
+    }
+    # The remedy differs per architecture: x86 has firmware switches and two
+    # modules to load; arm64 KVM is built into the kernel and only exists when the
+    # firmware booted it at EL2 or the hypervisor exposes nested virtualization.
+    kvm_fix() {
+      case "$PF_ARCH" in
+        aarch64) echo "on bare metal check that the firmware boots the kernel at EL2 (dmesg | grep -i kvm); on a VM recreate it with nested virtualization enabled (Apple silicon: a Lima or other Virtualization.framework VM with nestedVirtualization on, M3 or newer, macOS 15 or newer)" ;;
+        *) echo "on bare metal enable VT-x or AMD-V in firmware and modprobe kvm_intel or kvm_amd; on a VM recreate it with nested virtualization enabled (GCE: --enable-nested-virtualization)" ;;
+      esac
+    }
+    check_tun() {
+      [ -n "$PF_SKIP_DEVICES" ] || [ -c "$PF_DEV/net/tun" ] ||
+        fail "$PF_DEV/net/tun is missing. FIX: modprobe tun on the host"
+    }
+    check_cgroup2() {
+      [ -f "$PF_SYS/fs/cgroup/cgroup.controllers" ] ||
+        fail "cgroup v2 is not mounted at /sys/fs/cgroup. FIX: boot the host with systemd.unified_cgroup_hierarchy=1"
+    }
+    check_glibc() {
+      version_ge "$PF_GLIBC" 2.34 ||
+        fail "glibc $PF_GLIBC is older than 2.34, the released orchestrator needs 2.34+. FIX: use an Ubuntu 24.04 host"
+    }
+    check_nbd() {
+      "$PF_MODPROBE" -n nbd >/dev/null 2>&1 ||
+        fail "the running kernel has no nbd module. FIX: apt-get install linux-modules-$PF_UNAME_R on the host and reboot"
+    }
+    check_tools() {
+      local t missing=()
+      # shellcheck disable=SC2086
+      for t in $PF_TOOLS; do
+        command -v "$t" >/dev/null 2>&1 || missing+=("$t")
+      done
+      [ "${#missing[@]}" -eq 0 ] ||
+        fail "missing on the host: ${missing[*]}. FIX: apt-get install iptables rsync e2fsprogs iproute2 on the host (the orchestrator execs them there), then start the stack again"
+    }
+    check_disk() {
+      [ "${PF_FREE_GIB:-0}" -ge "$PF_MIN_FREE_GIB" ] ||
+        fail "only ${PF_FREE_GIB} GiB free on /, need ${PF_MIN_FREE_GIB}. FIX: free space on / or give the host a larger disk"
+    }
+
+    main() {
+      check_arch; check_page_size; check_kernel; check_kvm; check_tun; check_cgroup2; check_glibc; check_nbd; check_tools; check_disk
+      if [ "${#FAILURES[@]}" -gt 0 ]; then
+        for f in "${FAILURES[@]}"; do echo "preflight: $f" >&2; done
+        echo "FIX: resolve the ${#FAILURES[@]} item(s) above, then start the stack again" >&2
+        exit 1
+      fi
+      echo "preflight: ok (arch=$PF_ARCH page=$PF_PAGE_SIZE kernel=$PF_UNAME_R glibc=$PF_GLIBC free=${PF_FREE_GIB}GiB)"
+    }
+
+    if [ -z "${PF_NO_MAIN:-}" ]; then main; fi
+  kernel-gate.sh: |
+    #!/usr/bin/env bash
+    # kernel-gate: 宿主机内核不对就【不让 orchestrator 起来】。
+    #
+    # 为什么需要它(而不是只靠 preflight):
+    #   preflight 的内核下限是 6.8(上游原版,写死在函数里的 local floor)。
+    #   6.8 能跑沙箱,所以它放行 —— 但 6.8 上 cgroup v2 的 memory.peak 是 0444
+    #   只读,orchestrator 重置不了,sandbox 指标从"区间峰值"退化成"历史累计
+    #   峰值"。我们要求和生产一致的 6.14,这是【我们的策略】,比上游更严。
+    #
+    # 为什么是 initContainer 而不是 readinessProbe:
+    #   api 的服务发现(shared/pkg/servicediscovery/kube/pods.go)只判
+    #   `p.Status.Phase != PodRunning`,源码注释明确写了
+    #   "the Ready condition is deliberately not consulted"。
+    #   所以 readinessProbe 失败的 pod 【照样会被发现并派沙箱】。
+    #   卡在 initContainer 的 pod 处于 Pending,进不了 PodRunning,发现侧看不到。
+    #   → 只有 initContainer 能真正摘掉这个节点。
+    #
+    # 它堵的是什么:
+    #   节点池 InitializeScript 装内核需要重启,而它跑在 kubelet【之后】——
+    #   节点会先以旧内核 Ready(实测 94 秒窗口),这期间建的沙箱会被重启杀掉。
+    #   有了这个闸,那 94 秒里 orchestrator 根本不 Running,api 发现不到这台,
+    #   不会往上派沙箱。重启后内核对了,闸自动放行。
+    #   顺带也覆盖:换错镜像、新建池忘配脚本、手工降级 —— 任何内核不对的情形。
+    #
+    # fail-closed:内核不对就一直 Pending,不会"凑合着跑"。
+    #   ⚠️ 代价:内核升级失败的节点会永远卡 Init:Error / Init:CrashLoopBackOff,
+    #      不会自愈,也不会有人主动告诉你。排查:
+    #        kubectl -n e2b-experiment get pods -l app.kubernetes.io/name=orchestrator
+    #        kubectl -n e2b-experiment logs <pod> -c kernel-gate
+    #
+    # 每个变量可覆盖,便于双向测试(把 KG_MIN_KERNEL 设成 99.0 就能验失败路径)。
+    if [ -z "${KG_NO_MAIN:-}" ]; then set -uo pipefail; fi
+
+    KG_UNAME_R="${KG_UNAME_R:-$(uname -r)}"
+    KG_MIN_KERNEL="${KG_MIN_KERNEL:-6.14}"
+    KG_CGROUP_ROOT="${KG_CGROUP_ROOT:-/sys/fs/cgroup}"
+
+    # version_ge A B: A >= B,用 sort -V。和 preflight.sh 里的同一实现
+    version_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1)" = "$2" ]; }
+
+    # 硬闸:内核版本。可双向验证,是放行与否的唯一依据
+    check_kernel() {
+      version_ge "${KG_UNAME_R%%-*}" "$KG_MIN_KERNEL"
+    }
+
+    # 软探针:直接测 memory.peak 能不能写 —— 这才是我们真正要的能力,
+    # 版本号只是它的代理指标。
+    # ⚠️ 只打日志,【不作为放行依据】,两个原因:
+    #   1. 失败方向没验过。手头没有 6.8 的机器,无法确认"该拦时真的拦"。
+    #      而 root 对 0444 文件有 DAC 绕过,open(O_RDWR) 可能成功、write 才失败,
+    #      具体行为我没在 6.8 上实测。
+    #   2. 它在根 cgroup 下建临时目录,而那棵树是 systemd 管的,
+    #      不该让一个探针成为起不起服务的决定因素。
+    probe_mempeak() {
+      local t="$KG_CGROUP_ROOT/e2b-kgate-$$" r
+      grep -qw memory "$KG_CGROUP_ROOT/cgroup.subtree_control" 2>/dev/null \
+        || { echo "no-memory-controller"; return; }
+      mkdir "$t" 2>/dev/null || { echo "mkdir-failed"; return; }
+      if [ ! -f "$t/memory.peak" ]; then
+        r="no-file"
+      elif echo 0 > "$t/memory.peak" 2>/dev/null; then
+        r="writable($(stat -c %A "$t/memory.peak" 2>/dev/null))"
+      else
+        r="readonly($(stat -c %A "$t/memory.peak" 2>/dev/null))"
+      fi
+      rmdir "$t" 2>/dev/null || r="$r,cleanup-failed:$t"
+      echo "$r"
+    }
+
+    main() {
+      local probe
+      probe="$(probe_mempeak)"
+      if check_kernel; then
+        echo "kernel-gate: ok (kernel=$KG_UNAME_R >= $KG_MIN_KERNEL, memory.peak=$probe)"
+        exit 0
+      fi
+      cat >&2 <<EOF
+    kernel-gate: 宿主机内核 $KG_UNAME_R 低于要求的 $KG_MIN_KERNEL,拒绝启动 orchestrator。
+    kernel-gate: memory.peak 探针结果 = $probe
+    kernel-gate:
+    kernel-gate: 这【不是】故障,是设计如此 —— 节点内核不对时主动摘掉自己,
+    kernel-gate: 避免 api 往这台派沙箱(发现侧不看 Ready,只有 Pending 才摘得掉)。
+    kernel-gate:
+    kernel-gate: 如果这台节点正在升内核:节点池的 InitializeScript 装完会重启,
+    kernel-gate:   重启后内核就对了,这个闸会自动放行。等着就行(实测约 5 分钟)。
+    kernel-gate: 如果它一直卡在这里:
+    kernel-gate:   1. 看节点上 /var/log/e2b-post.log,内核是不是装失败了
+    kernel-gate:      (脚本里 dpkg -C 非空就不重启,所以会留在旧内核)
+    kernel-gate:   2. 确认节点池的 NodeConfig.InitializeScript 是带内核升级的版本
+    kernel-gate:      (sha256 见 manifests/node-pool/README.md)
+    kernel-gate:   3. 真要临时放行,给 DaemonSet 的 kernel-gate 容器设
+    kernel-gate:      KG_MIN_KERNEL=6.8 —— 但那样 sandbox 指标是历史累计峰值,
+    kernel-gate:      不是区间峰值,监控会看到一条只增不减的曲线
+    EOF
+      exit 1
+    }
+
+    if [ -z "${KG_NO_MAIN:-}" ]; then main; fi
+  orchestrator-launch.sh: |
+    #!/usr/bin/env bash
+    # orchestrator-launch: PID 1 of the compose service "orchestrator". Starts the
+    # released orchestrator binary in PID 1's namespaces through nsenter and, on
+    # SIGTERM, ends every sandbox before forwarding the signal. Firecracker
+    # processes live in /sys/fs/cgroup/e2b/<sandbox>, outside compose's reach, and
+    # the orchestrator itself only drains (waits) on SIGTERM; killing the cgroups
+    # first is what makes `docker compose down`, `stop`, `restart` and a bare
+    # `docker stop` leave no sandbox behind and lets the drain finish at once.
+    # It sweeps again when the child dies on its own, so `restart: unless-stopped`
+    # cannot start a fresh orchestrator beside a crashed one's sandboxes.
+    # Compose pre_stop hooks were verified not to fire on v5.5.0.
+    # Test hooks: OL_CGROUP_ROOT (fake cgroup tree), OL_COMMAND (child command line).
+    set -euo pipefail
+
+    OL_CGROUP_ROOT="${OL_CGROUP_ROOT:-/sys/fs/cgroup/e2b}"
+
+    log() { echo "orchestrator-launch: $*"; }
+
+    # shellcheck disable=SC2329  # invoked from the SIGTERM trap
+    sweep() {
+      local d ended=0 failed=0
+      for d in "$OL_CGROUP_ROOT"/*/; do
+        [ -d "$d" ] || continue
+        if echo 1 > "$d/cgroup.kill" 2>/dev/null; then
+          ended=$((ended + 1))
+        else
+          failed=$((failed + 1))
+          log "warning: could not write $d/cgroup.kill"
+        fi
+      done
+      log "sweep: ended $ended sandbox cgroup(s), $failed not writable"
+    }
+
+    if [ -n "${OL_COMMAND:-}" ]; then
+      # Test hook: a command line with shell quoting, evaluated on purpose.
+      eval "set -- $OL_COMMAND"
+    else
+      set -- nsenter -t 1 -m -u -i -n -C -w/ -- \
+        /usr/bin/env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+        /var/lib/e2b/bin/orchestrator
+    fi
+
+    # The trap is installed before the child starts so a SIGTERM arriving in the
+    # gap between fork and `trap` cannot skip the sweep and fall back to bash's
+    # default (immediate exit, sandboxes and child left running). `terminating`
+    # distinguishes an operator-requested stop from the child dying on its own,
+    # which decides below whether a non-zero exit gets a FIX line.
+    terminating=""
+    child=""
+
+    # shellcheck disable=SC2329  # invoked from the SIGTERM trap
+    # shellcheck disable=SC2317  # invoked only through the trap below; shellcheck 0.9 cannot see that
+    on_term() {
+      terminating=1
+      log "SIGTERM: ending sandboxes, then the orchestrator (pid ${child:-unknown})"
+      sweep
+      if [ -n "$child" ]; then
+        kill -TERM "$child" 2>/dev/null || true
+      fi
+    }
+    trap on_term TERM INT
+
+    "$@" &
+    child=$!
+    # Only claim success once the child is confirmed alive; a child that failed
+    # to exec (e.g. a missing /var/lib/e2b/bin/orchestrator) must not be logged
+    # as "started".
+    if kill -0 "$child" 2>/dev/null; then
+      log "started $1 (pid $child)"
+    fi
+
+    # `wait` returns early when a trapped signal arrives; loop until the child is gone.
+    set +e
+    wait "$child"; status=$?
+    while kill -0 "$child" 2>/dev/null; do
+      wait "$child"; status=$?
+    done
+    set -e
+    log "orchestrator exited with status $status"
+    if [ "$status" -ne 0 ] && [ -z "$terminating" ]; then
+      # The child died on its own: a crash, or a failed exec. This is the one exit
+      # path `restart: unless-stopped` reacts to, so sweep here as well. Without
+      # it Compose starts a fresh orchestrator beside the Firecracker processes of
+      # the dead one, which sit in host cgroups outside this container and which
+      # nothing else would end. Logged before the FIX line, which stays last.
+      sweep
+      echo "FIX: read the orchestrator and api logs for the orchestrator's own error; if /var/lib/e2b/bin/orchestrator is missing, the install-artifacts initContainer did not finish, so check its log" >&2
+    fi
+    exit "$status"
